@@ -52,8 +52,10 @@ int vita_avcdec_wants_resync(void);
 int vita_avcdec_resync(void);
 
 // How many pictures a fresh decoder holds, how long decode calls were delayed
-// to space them out (ms, since the last call), and total resyncs
-void vita_avcdec_get_backlog_stats(unsigned int *baseline, unsigned int *paced_ms, unsigned int *resyncs);
+// to space them out (ms, since the last call), total resyncs, pictures
+// collected early with sceAvcdecDecodeStop (since the last call) and whether
+// that works (0 untested, 1 works, 2 doesn't)
+void vita_avcdec_get_backlog_stats(unsigned int *baseline, unsigned int *paced_ms, unsigned int *resyncs, unsigned int *stop_recovered, int *stop_mode);
 
 // Output frames carry pipeline timestamps (all av_gettime_relative()):
 // pts = arrival of the access unit, pkt_dts = start of the decode call that

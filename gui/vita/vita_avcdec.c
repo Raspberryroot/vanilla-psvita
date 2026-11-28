@@ -147,6 +147,16 @@ static unsigned int calls_since_create = 0;
 static unsigned int held_before_resync = 0;
 static int have_resynced = 0;
 
+// Collecting held pictures with sceAvcdecDecodeStop (see collect_with_stop)
+enum { STOP_UNTESTED, STOP_WORKS, STOP_BROKEN };
+static int stop_state = STOP_UNTESTED;
+static unsigned int stop_noop_calls = 0;
+static unsigned int calls_since_first_stop = 0;
+static int stop_used = 0;
+static _Atomic unsigned int stat_stop_recovered = 0;
+#define STOP_VERIFY_CALLS   60
+#define STOP_GIVE_UP_NOOPS  30
+
 static _Atomic unsigned int stat_resyncs = 0;
 static _Atomic unsigned long long stat_paced_us = 0;
 
@@ -426,6 +436,60 @@ static int picture_sequence(const SceAvcdecPicture *picture, uint32_t newest, ui
     return 0;
 }
 
+// The decoder hands back at most one picture per call and only when given a
+// new one, so it stays (at least) 3 frames behind. sceAvcdecDecodeStop is
+// meant for the end of a video: it returns the pictures still inside the
+// decoder without being given a new one. Calling it after every frame
+// collects that frame right away, as long as the decoder keeps working
+// normally afterwards (checked: if the next decode calls fail, we stop using
+// it; the caller then resets the decoder and asks for an IDR frame).
+// Returns a negative SCE error if Stop itself failed.
+static int collect_with_stop(int slot, uint32_t newest, SceAvcdecPicture *picture, uint32_t *out_seq, int *have_picture, int *got)
+{
+    for (int i = 0; i < 4 && held_pictures > 0; i++) {
+        SceAvcdecPicture p;
+        fill_picture(&p, slot);
+        SceAvcdecPicture *pictures[1] = { &p };
+        SceAvcdecArrayPicture ap;
+        memset(&ap, 0, sizeof(ap));
+        ap.numOfElm = 1;
+        ap.pPicture = pictures;
+
+        SceUInt64 start = sceKernelGetProcessTimeWide();
+        int ret = sceAvcdecDecodeStop(&decoder, &ap);
+        atomic_fetch_add(&stat_decode_us, sceKernelGetProcessTimeWide() - start);
+        if (!stop_used) {
+            stop_used = 1;
+            calls_since_first_stop = 0;
+            vpilog("First sceAvcdecDecodeStop: 0x%08X, %u picture(s)%s\n", ret, ret >= 0 ? ap.numOfOutput : 0,
+                   ret >= 0 && ap.numOfOutput ? "" : " - nothing came out");
+        }
+        if (ret < 0) {
+            vpilog("sceAvcdecDecodeStop failed: 0x%08X, not using it\n", ret);
+            stop_state = STOP_BROKEN;
+            return ret;
+        }
+        if (ap.numOfOutput == 0) {
+            if (stop_state == STOP_UNTESTED && ++stop_noop_calls >= STOP_GIVE_UP_NOOPS) {
+                vpilog("sceAvcdecDecodeStop never returns held pictures, not using it\n");
+                stop_state = STOP_BROKEN;
+            }
+            return 0;
+        }
+
+        uint32_t s;
+        if (picture_sequence(&p, newest, &s) && (!*have_picture || s > *out_seq)) {
+            *picture = p;
+            *out_seq = s;
+            *have_picture = 1;
+            *got = 1;
+            held_pictures = newest - s;
+            atomic_fetch_add(&stat_stop_recovered, 1);
+        }
+    }
+    return 0;
+}
+
 int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFrame *frame)
 {
     if (!decoder_created) {
@@ -485,8 +549,16 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFram
     int ret = decode_one(es_buffer, size, seq, slot, &picture, &got);
 
     if (ret < 0) {
+        if (stop_used && stop_state == STOP_UNTESTED) {
+            vpilog("Decoding fails after sceAvcdecDecodeStop (0x%08X), not using it\n", ret);
+            stop_state = STOP_BROKEN;
+        }
         atomic_fetch_add(&stat_errors, 1);
         return ret;
+    }
+    if (stop_used && stop_state == STOP_UNTESTED && ++calls_since_first_stop >= STOP_VERIFY_CALLS) {
+        vpilog("Decoding keeps working with sceAvcdecDecodeStop after every frame\n");
+        stop_state = STOP_WORKS;
     }
 
     uint32_t out_seq = 0;
@@ -518,6 +590,19 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFram
                seq, (unsigned int) size, nals, since_previous < 0 ? -1.0 : since_previous / 1000.0,
                got ? (have_picture ? "returned a picture" : "returned an untagged picture") : "returned NO picture",
                held_pictures);
+    }
+
+    // Collect this frame right away instead of 3 frames later
+    if (held_pictures > 0 && stop_state != STOP_BROKEN) {
+        unsigned int held_now = held_pictures;
+        int stop_ret = collect_with_stop(slot, seq, &picture, &out_seq, &have_picture, &got);
+        if (trace) {
+            vpilog("decoder trace: sceAvcdecDecodeStop took it from holding %u to %u\n", held_now, held_pictures);
+        }
+        if (stop_ret < 0) {
+            atomic_fetch_add(&stat_errors, 1);
+            return stop_ret;
+        }
     }
 
     // Learn how many pictures a settled fresh decoder holds
@@ -625,8 +710,10 @@ int vita_avcdec_resync(void)
     return ret;
 }
 
-void vita_avcdec_get_backlog_stats(unsigned int *baseline, unsigned int *paced_ms, unsigned int *resyncs)
+void vita_avcdec_get_backlog_stats(unsigned int *baseline, unsigned int *paced_ms, unsigned int *resyncs, unsigned int *stop_recovered, int *stop_mode)
 {
+    *stop_recovered = atomic_exchange(&stat_stop_recovered, 0);
+    *stop_mode = stop_state;
     *baseline = baseline_held;
     *paced_ms = (unsigned int) (atomic_exchange(&stat_paced_us, 0) / 1000);
     *resyncs = atomic_load(&stat_resyncs);
