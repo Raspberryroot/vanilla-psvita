@@ -1,5 +1,12 @@
 # Vanilla
 
+> **This is an unofficial fork with a PlayStation Vita port of Vanilla.**
+> The Vita runs Vanilla as a client and connects "Via Server" to `vanilla-pipe` on another machine (e.g. a Steam Deck).
+> Setup, controls and build instructions: [`vita/README.md`](vita/README.md).
+>
+> The Vita port was written by Claude (Anthropic's AI assistant). Raspberryroot tested it on real hardware and reported the problems; he did not write the code.
+> It works with the normal, unmodified Vanilla / `vanilla-pipe`. All credit for Vanilla itself goes to the [Vanilla developers](https://github.com/vanilla-wiiu/vanilla).
+
 This is a **work-in-progress** software clone of the Wii U gamepad. No warranty is provided and everything should be considered **alpha** at best.
 
 <p align="center">
