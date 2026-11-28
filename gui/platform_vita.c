@@ -4,12 +4,15 @@
 #include <stdatomic.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/display.h>
+#include <psp2/kernel/threadmgr.h>
 #include <psp2/motion.h>
 #include <psp2/power.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <vanilla.h>
+#include <libavutil/time.h>
 
 #include "menu/menu.h"
 #include "vita/vita_avcdec.h"
@@ -101,6 +104,222 @@ static void sdl_log_output(void *userdata, int category, SDL_LogPriority priorit
     log_line(category == SDL_LOG_CATEGORY_APPLICATION ? prefix : "SDL ", message);
 }
 
+
+// ---------------------------------------------------------------------------
+// Per-frame latency trace, from a frame reaching the frontend to the moment
+// the display starts scanning it out:
+//
+//   arrival -> decode call starts      "decode queue"
+//   (frames the decoder held back)     "held in decoder"
+//   decode call                        "decode"
+//   picture ready -> main loop takes it "wait for main loop"
+//   -> SDL_RenderPresent returned      "upload+draw"
+//   -> GPU done, buffer handed to display (display queue callback in SDL)
+//                                      "GPU+flip queue"
+//   -> next vblank, scanout starts     "wait for vblank"
+//
+// The display callback hook needs our patched SDL (vita/patches); with an
+// unpatched SDL the symbols are missing and the last two stages are skipped.
+// ---------------------------------------------------------------------------
+
+extern Uint32 SDL_VITA_GXM_present_tag __attribute__((weak));
+extern void (*SDL_VITA_GXM_display_hook)(Uint32 tag) __attribute__((weak));
+
+#define TRACE_RING 16
+
+typedef struct {
+    int64_t arrival, arrival_input, decode_start, decode_us, picked_up, presented;
+    _Atomic long long flipped;
+    int in_use;
+} frame_trace_t;
+
+static frame_trace_t trace_ring[TRACE_RING];
+static unsigned int trace_next = 0;
+
+enum {
+    STAGE_QUEUE, STAGE_HELD, STAGE_DECODE, STAGE_WAIT_MAIN, STAGE_DRAW,
+    STAGE_GPU, STAGE_VBLANK, STAGE_TOTAL, STAGE_COUNT
+};
+static const char *const stage_names[STAGE_COUNT] = {
+    "decode queue", "held in decoder", "decode", "wait for main loop",
+    "upload+draw", "GPU+flip queue", "wait for vblank", "TOTAL arrival to scanout"
+};
+
+typedef struct {
+    unsigned long long sum[STAGE_COUNT];
+    unsigned int max[STAGE_COUNT];
+    unsigned int count;
+    unsigned int never_shown;
+} stage_stats_t;
+
+static stage_stats_t stage_stats;
+static pthread_mutex_t stage_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+// Last vblank and the measured refresh period, from vblank_main
+static _Atomic long long last_vblank_us = 0;
+static _Atomic unsigned int vblank_period_ns = 16683333;
+static volatile int vblank_running = 0;
+static pthread_t vblank_thread;
+
+static void *vblank_main(void *arg)
+{
+    sceKernelChangeThreadPriority(sceKernelGetThreadId(), 64);
+    long long prev = 0;
+    double period_ns = 16683333.0;
+    while (vblank_running) {
+        sceDisplayWaitVblankStart();
+        long long now = av_gettime_relative();
+        if (prev) {
+            double d = (double) (now - prev) * 1000.0;
+            // Ignore missed vblanks (thread didn't get scheduled in time)
+            if (d > 15000000.0 && d < 18500000.0) {
+                period_ns += (d - period_ns) / 64.0;
+                atomic_store(&vblank_period_ns, (unsigned int) period_ns);
+            }
+        }
+        prev = now;
+        atomic_store(&last_vblank_us, now);
+    }
+    return NULL;
+}
+
+static void display_hook(Uint32 tag)
+{
+    if (tag >= 1 && tag <= TRACE_RING) {
+        atomic_store(&trace_ring[tag - 1].flipped, (long long) av_gettime_relative());
+    }
+}
+
+static void add_stage(stage_stats_t *st, int stage, int64_t us)
+{
+    if (us < 0) us = 0;
+    st->sum[stage] += (unsigned long long) us;
+    if ((unsigned int) us > st->max[stage]) st->max[stage] = (unsigned int) us;
+}
+
+// Main thread: account for frames whose flip has happened
+static void process_traces(int64_t now)
+{
+    long long vblank = atomic_load(&last_vblank_us);
+    long long period_us = atomic_load(&vblank_period_ns) / 1000;
+
+    for (int i = 0; i < TRACE_RING; i++) {
+        frame_trace_t *t = &trace_ring[i];
+        if (!t->in_use) continue;
+
+        long long flipped = atomic_load(&t->flipped);
+        if (!flipped) {
+            // Never handed to the display (superseded); give up after a while
+            if (now - t->presented > 250000) {
+                t->in_use = 0;
+                pthread_mutex_lock(&stage_mutex);
+                stage_stats.never_shown++;
+                pthread_mutex_unlock(&stage_mutex);
+            }
+            continue;
+        }
+
+        // Scanout starts at the first vblank after the flip was queued. Wait
+        // until we've seen a vblank after it so we can place it exactly.
+        if (vblank < flipped || period_us <= 0) {
+            if (now - flipped < 100000) continue;
+            vblank = flipped; // vblank thread not running; assume immediate
+        }
+        long long shown = vblank - ((vblank - flipped) / period_us) * period_us;
+
+        pthread_mutex_lock(&stage_mutex);
+        stage_stats_t *st = &stage_stats;
+        int64_t decoded = t->decode_start + t->decode_us;
+        add_stage(st, STAGE_QUEUE, t->decode_start - t->arrival_input);
+        add_stage(st, STAGE_HELD, t->arrival_input - t->arrival);
+        add_stage(st, STAGE_DECODE, t->decode_us);
+        add_stage(st, STAGE_WAIT_MAIN, t->picked_up - decoded);
+        add_stage(st, STAGE_DRAW, t->presented - t->picked_up);
+        add_stage(st, STAGE_GPU, flipped - t->presented);
+        add_stage(st, STAGE_VBLANK, shown - flipped);
+        add_stage(st, STAGE_TOTAL, shown - t->arrival);
+        st->count++;
+        pthread_mutex_unlock(&stage_mutex);
+
+        t->in_use = 0;
+    }
+}
+
+int vpi_vita_trace_available(void)
+{
+    return &SDL_VITA_GXM_present_tag != NULL && &SDL_VITA_GXM_display_hook != NULL;
+}
+
+unsigned int vpi_vita_trace_begin_present(const AVFrame *frame, int64_t picked_up)
+{
+    if (!vpi_vita_trace_available()) {
+        return 0;
+    }
+    SDL_VITA_GXM_display_hook = display_hook;
+
+    if (!frame) {
+        SDL_VITA_GXM_present_tag = 0;
+        return 0;
+    }
+
+    unsigned int idx = trace_next;
+    trace_next = (trace_next + 1) % TRACE_RING;
+    frame_trace_t *t = &trace_ring[idx];
+    if (t->in_use) {
+        // Ring wrapped before this one was accounted for
+        pthread_mutex_lock(&stage_mutex);
+        stage_stats.never_shown++;
+        pthread_mutex_unlock(&stage_mutex);
+    }
+    t->arrival = frame->pts;
+    t->arrival_input = frame->best_effort_timestamp;
+    t->decode_start = frame->pkt_dts;
+    t->decode_us = frame->duration;
+    t->picked_up = picked_up;
+    t->presented = 0;
+    atomic_store(&t->flipped, 0);
+    t->in_use = 0;
+
+    SDL_VITA_GXM_present_tag = idx + 1;
+    return idx + 1;
+}
+
+void vpi_vita_trace_end_present(unsigned int tag)
+{
+    int64_t now = av_gettime_relative();
+    if (tag >= 1 && tag <= TRACE_RING) {
+        frame_trace_t *t = &trace_ring[tag - 1];
+        t->presented = now;
+        t->in_use = 1;
+    }
+    if (vpi_vita_trace_available()) {
+        SDL_VITA_GXM_present_tag = 0;
+    }
+    process_traces(now);
+}
+
+static void log_stage_stats(void)
+{
+    stage_stats_t st;
+    pthread_mutex_lock(&stage_mutex);
+    st = stage_stats;
+    memset(&stage_stats, 0, sizeof(stage_stats));
+    pthread_mutex_unlock(&stage_mutex);
+
+    if (!st.count) return;
+
+    char buf[512];
+    size_t len = snprintf(buf, sizeof(buf), "frame trace avg/max ms (%u frames%s):", st.count,
+                          st.never_shown ? ", some never shown" : "");
+    for (int i = 0; i < STAGE_COUNT && len < sizeof(buf); i++) {
+        unsigned long long avg = st.sum[i] / st.count;
+        len += snprintf(buf + len, sizeof(buf) - len, "%s %s %llu.%llu/%u.%u",
+                        i ? (i == STAGE_TOTAL ? " =" : ",") : "", stage_names[i],
+                        avg / 1000, (avg % 1000) / 100, st.max[i] / 1000, (st.max[i] % 1000) / 100);
+    }
+    log_line("", buf);
+}
+
 // Implemented in ui_sdl.c
 void vui_sdl_vita_audio_stats(unsigned int *underruns, unsigned int *skips);
 
@@ -173,18 +392,26 @@ static void *watchdog_main(void *arg)
         unsigned int lat_count = atomic_exchange(&frame_latency_count, 0);
         unsigned long long lat_sum = atomic_exchange(&frame_latency_sum_us, 0);
         unsigned int lat_max = atomic_exchange(&frame_latency_max_us, 0);
-        if (lat_count) {
+        if (lat_count && !vpi_vita_trace_available()) {
             snprintf(buf, sizeof(buf), "vita pipeline: frame arrival to on screen avg %llu.%llu ms max %u.%u ms",
                      (lat_sum / lat_count) / 1000, ((lat_sum / lat_count) % 1000) / 100,
                      lat_max / 1000, (lat_max % 1000) / 100);
             log_line("", buf);
         }
 
+        log_stage_stats();
+
         unsigned int depth_avg_x10, depth_max, no_output, skipped;
         vita_avcdec_get_depth_stats(&depth_avg_x10, &depth_max, &no_output, &skipped);
+        unsigned int drained, drain_calls, resyncs;
+        int drain_mode;
+        vita_avcdec_get_backlog_stats(&drained, &drain_calls, &resyncs, &drain_mode);
         if (new_decoded) {
-            snprintf(buf, sizeof(buf), "decoder holds back avg %u.%u frames (max %u), %u decode calls returned no picture, %u older pictures skipped",
-                     depth_avg_x10 / 10, depth_avg_x10 % 10, depth_max, no_output, skipped);
+            static const char *const modes[] = { "untested", "works", "doesn't work" };
+            snprintf(buf, sizeof(buf), "decoder holds back avg %u.%u frames (max %u), %u decode calls returned no picture; "
+                     "drain %s (%u recovered in %u tries), %u resyncs so far",
+                     depth_avg_x10 / 10, depth_avg_x10 % 10, depth_max, no_output,
+                     modes[drain_mode >= 0 && drain_mode <= 2 ? drain_mode : 0], drained, drain_calls, resyncs);
             log_line("", buf);
         }
 
@@ -263,6 +490,12 @@ void vpi_vita_init(void)
         watchdog_running = 0;
     }
 
+    vblank_running = 1;
+    if (pthread_create(&vblank_thread, NULL, vblank_main, NULL) != 0) {
+        vblank_running = 0;
+    }
+    log_line("", vpi_vita_trace_available() ? "Display timing trace available" : "Display timing trace unavailable (unpatched SDL)");
+
     if (sceMotionStartSampling() >= 0) {
         motion_started = 1;
     }
@@ -284,6 +517,10 @@ void vpi_vita_quit(void)
     if (watchdog_running) {
         watchdog_running = 0;
         pthread_join(watchdog_thread, NULL);
+    }
+    if (vblank_running) {
+        vblank_running = 0;
+        pthread_join(vblank_thread, NULL);
     }
 
     if (motion_started) {

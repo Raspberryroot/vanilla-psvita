@@ -1,0 +1,57 @@
+diff --git a/src/render/vitagxm/SDL_render_vita_gxm.c b/src/render/vitagxm/SDL_render_vita_gxm.c
+index 9267b4e..66cb65f 100644
+--- a/src/render/vitagxm/SDL_render_vita_gxm.c
++++ b/src/render/vitagxm/SDL_render_vita_gxm.c
+@@ -198,6 +198,9 @@ void StartDrawing(SDL_Renderer *renderer)
+     data->drawing = SDL_TRUE;
+ }
+ 
++Uint32 SDL_VITA_GXM_present_tag = 0;
++void (*SDL_VITA_GXM_display_hook)(Uint32 tag) = NULL;
++
+ static int VITA_GXM_SetVSync(SDL_Renderer *renderer, const int vsync)
+ {
+     VITA_GXM_RenderData *data = renderer->driverdata;
+@@ -1160,6 +1163,7 @@ static int VITA_GXM_RenderPresent(SDL_Renderer *renderer)
+         (SceGxmSyncObject *)data->displayBufferSync[data->backBufferIndex]);
+ #endif
+ 
++    data->displayData.tag = SDL_VITA_GXM_present_tag;
+     sceGxmDisplayQueueAddEntry(
+         data->displayBufferSync[data->frontBufferIndex], // OLD fb
+         data->displayBufferSync[data->backBufferIndex],  // NEW fb
+diff --git a/src/render/vitagxm/SDL_render_vita_gxm_tools.c b/src/render/vitagxm/SDL_render_vita_gxm_tools.c
+index 31a321a..34c2039 100644
+--- a/src/render/vitagxm/SDL_render_vita_gxm_tools.c
++++ b/src/render/vitagxm/SDL_render_vita_gxm_tools.c
+@@ -149,6 +149,10 @@ static void display_callback(const void *callback_data)
+     framebuf.height = VITA_GXM_SCREEN_HEIGHT;
+     sceDisplaySetFrameBuf(&framebuf, SCE_DISPLAY_SETBUF_NEXTFRAME);
+ 
++    if (SDL_VITA_GXM_display_hook) {
++        SDL_VITA_GXM_display_hook(display_data->tag);
++    }
++
+     if (display_data->wait_vblank) {
+         sceDisplayWaitVblankStart();
+     }
+diff --git a/src/render/vitagxm/SDL_render_vita_gxm_types.h b/src/render/vitagxm/SDL_render_vita_gxm_types.h
+index c72c5eb..ae99953 100644
+--- a/src/render/vitagxm/SDL_render_vita_gxm_types.h
++++ b/src/render/vitagxm/SDL_render_vita_gxm_types.h
+@@ -52,8 +52,15 @@ typedef struct
+ {
+     void *address;
+     Uint8 wait_vblank;
++    Uint32 tag; // Vanilla: application tag, passed to SDL_VITA_GXM_display_hook
+ } VITA_GXM_DisplayData;
+ 
++/* Vanilla: lets the application see when each presented frame is handed to
++ * the display (display queue callback, i.e. after the GPU finished it). The
++ * tag in effect at SDL_RenderPresent is passed to the hook. */
++extern Uint32 SDL_VITA_GXM_present_tag;
++extern void (*SDL_VITA_GXM_display_hook)(Uint32 tag);
++
+ typedef struct clear_vertex
+ {
+     float x;

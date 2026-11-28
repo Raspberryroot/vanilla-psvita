@@ -9,6 +9,9 @@
 
 #include "platform.h"
 
+#include <libavutil/time.h>
+#include <stdio.h>
+
 // Wii U gamepad stream is 854x480, coded as 54x30 macroblocks (864x480)
 #define GAMEPAD_WIDTH    854
 #define GAMEPAD_HEIGHT   480
@@ -23,10 +26,9 @@ static const unsigned int REF_FRAME_OPTIONS[] = {1, 2, 4};
 #define REF_FRAME_OPTION_COUNT (sizeof(REF_FRAME_OPTIONS) / sizeof(REF_FRAME_OPTIONS[0]))
 static unsigned int ref_option = 0;
 
-// Most pictures we let the decoder return per call. Must be 1: the Vita's
+// We only ever let the decoder return one picture per call: the Vita's
 // decoder rejects anything else with SCE_AVCDEC_ERROR_INVALID_PARAM (seen
 // on real hardware).
-#define MAX_PICTURES_PER_CALL 1
 
 // Input buffers get a little zero padding after the bitstream
 #define ES_PADDING       64
@@ -80,6 +82,40 @@ static _Atomic unsigned int stat_skipped = 0;
 
 static uint32_t au_sequence = 0;
 static int64_t au_arrival[ARRIVAL_HISTORY];
+
+// Backlog handling and tracing (see drain_backlog below)
+#define DRAIN_MAX_PER_CALL   8
+#define DRAIN_GIVE_UP_FAILS  3
+#define DRAIN_GIVE_UP_NOOPS  30
+#define RESYNC_AFTER_US      300000
+#define RESYNC_MIN_GAP_US    3000000
+
+enum { DRAIN_UNTESTED, DRAIN_WORKS, DRAIN_BROKEN };
+static int drain_state = DRAIN_UNTESTED;
+static unsigned int drain_fail_count = 0;
+static unsigned int drain_noop_count = 0;
+static uint8_t param_sets[256];
+static size_t param_sets_size = 0;
+
+// Fed access units that haven't produced a picture yet
+static unsigned int held_pictures = 0;
+static int64_t held_since_us = 0;
+static int64_t last_resync_us = 0;
+static _Atomic int resync_wanted = 0;
+static int resync_useless = 0;
+static int resync_check_calls = 0;
+
+static _Atomic unsigned int stat_drained = 0;
+static _Atomic unsigned int stat_drain_calls = 0;
+static _Atomic unsigned int stat_resyncs = 0;
+
+// Detailed per-call trace for the first calls after (re)creating the decoder,
+// and for unusual calls, so the log shows exactly what the decoder does
+#define TRACE_CALLS_AFTER_CREATE 6
+#define TRACE_UNUSUAL_MAX        60
+static int trace_calls_left = TRACE_CALLS_AFTER_CREATE;
+static unsigned int trace_unusual_count = 0;
+static int64_t last_decode_us = 0;
 
 static SceUID alloc_phycont(const char *name, size_t size, void **base)
 {
@@ -151,6 +187,9 @@ static int open_with_refs(unsigned int refs)
     }
     decoder_created = 1;
     decoder_query = query;
+    held_pictures = 0;
+    held_since_us = 0;
+    trace_calls_left = TRACE_CALLS_AFTER_CREATE;
 
     // Output memory may still be around from the previous session (see
     // vita_avcdec_close), in which case it's reused as-is
@@ -207,6 +246,189 @@ static void release_slot(void *opaque, uint8_t *data)
     atomic_fetch_and(&busy_slots, ~bit);
 }
 
+// ---------------------------------------------------------------------------
+// Backlog handling
+//
+// Every access unit from the Wii U holds exactly one picture, and in normal
+// operation the decoder hands that picture straight back. But user logs show
+// that now and then a call returns nothing (typically right after a network
+// hiccup delivered a burst of frames), and from then on every call returns
+// the picture of the access unit *before*, because we can only ever take one
+// picture per call. Each of these events adds one frame (16.7 ms) of latency
+// for the rest of the session.
+//
+// So whenever the decoder holds pictures back, we try to get them out:
+//  1. "Drain": feed it an access unit that contains no picture (just the
+//     SPS/PPS from the last IDR frame, which is legal to repeat). If the
+//     decoder hands back a held picture in return, we've caught up a frame
+//     without disturbing anything.
+//  2. "Resync": if draining doesn't work on this hardware, ask the Wii U for
+//     an IDR frame and start a fresh decoder on it (see
+//     vita_avcdec_wants_resync).
+// ---------------------------------------------------------------------------
+
+
+static int64_t now_us(void)
+{
+    return av_gettime_relative();
+}
+
+static void describe_nals(const uint8_t *data, size_t size, char *out, size_t out_size)
+{
+    // List the NAL unit types in an Annex B buffer, e.g. "7,8,5x3"
+    int types[16];
+    int counts[16];
+    int n = 0;
+    out[0] = 0;
+    for (size_t i = 0; i + 3 < size; i++) {
+        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+            int t = data[i + 3] & 0x1F;
+            if (n > 0 && types[n - 1] == t) {
+                counts[n - 1]++;
+            } else if (n < 16) {
+                types[n] = t;
+                counts[n] = 1;
+                n++;
+            }
+            i += 3;
+        }
+    }
+    size_t len = 0;
+    for (int i = 0; i < n && len < out_size; i++) {
+        if (counts[i] > 1) {
+            len += snprintf(out + len, out_size - len, "%s%dx%d", i ? "," : "", types[i], counts[i]);
+        } else {
+            len += snprintf(out + len, out_size - len, "%s%d", i ? "," : "", types[i]);
+        }
+    }
+}
+
+// Remember the SPS/PPS in front of an IDR frame for draining
+static void save_param_sets(const uint8_t *data, size_t size)
+{
+    if (size < 5 || data[0] != 0 || data[1] != 0 || data[2] != 0 || data[3] != 1 || (data[4] & 0x1F) != 7) {
+        return;
+    }
+    // Everything up to the first slice NAL unit
+    for (size_t i = 4; i + 3 < size; i++) {
+        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+            int t = data[i + 3] & 0x1F;
+            if (t != 7 && t != 8) {
+                size_t end = i;
+                if (end > 0 && data[end - 1] == 0) {
+                    end--; // 4-byte start code
+                }
+                if (end <= sizeof(param_sets) - ES_PADDING) {
+                    memcpy(param_sets, data, end);
+                    memset(param_sets + end, 0, ES_PADDING);
+                    param_sets_size = end;
+                }
+                return;
+            }
+            i += 3;
+        }
+    }
+}
+
+static void fill_picture(SceAvcdecPicture *p, int slot)
+{
+    uint8_t *slot_mem = picture_mem + slot * SLOT_STRIDE;
+    memset(p, 0, sizeof(*p));
+    p->size = sizeof(*p);
+    p->frame.pixelType = SCE_AVCDEC_PIXELFORMAT_YUV420_PACKED_RASTER;
+    p->frame.framePitch = CODED_WIDTH;
+    p->frame.frameWidth = CODED_WIDTH;
+    p->frame.frameHeight = CODED_HEIGHT;
+    p->frame.pPicture[0] = slot_mem;
+    p->frame.pPicture[1] = slot_mem + CODED_WIDTH * CODED_HEIGHT;
+}
+
+// One sceAvcdecDecode call with a single output picture in `slot`.
+// Returns the SCE result; *got is set to whether a picture came back.
+static int decode_one(const uint8_t *es, size_t size, uint32_t pts, int slot, SceAvcdecPicture *picture, int *got)
+{
+    SceAvcdecAu au;
+    memset(&au, 0, sizeof(au));
+    au.es.pBuf = (void *) es;
+    au.es.size = size;
+    au.dts.lower = pts;
+    au.dts.upper = pts == 0xFFFFFFFF ? 0xFFFFFFFF : 0;
+    au.pts.lower = pts;
+    au.pts.upper = pts == 0xFFFFFFFF ? 0xFFFFFFFF : 0;
+
+    fill_picture(picture, slot);
+    SceAvcdecPicture *pictures[1] = { picture };
+
+    SceAvcdecArrayPicture array_picture;
+    memset(&array_picture, 0, sizeof(array_picture));
+    array_picture.numOfElm = 1;
+    array_picture.pPicture = pictures;
+
+    SceUInt64 start = sceKernelGetProcessTimeWide();
+    atomic_store(&decode_started_us, start);
+    int ret = sceAvcdecDecode(&decoder, &au, &array_picture);
+    atomic_store(&decode_started_us, 0);
+    atomic_fetch_add(&stat_decode_us, sceKernelGetProcessTimeWide() - start);
+
+    *got = ret >= 0 && array_picture.numOfOutput > 0;
+    return ret;
+}
+
+// Which fed access unit a picture belongs to; returns 0 if unknown
+static int picture_sequence(const SceAvcdecPicture *picture, uint32_t newest, uint32_t *out_seq)
+{
+    uint32_t s = picture->info.pts.lower;
+    if (picture->info.pts.upper == 0 && s <= newest && newest - s < ARRIVAL_HISTORY) {
+        *out_seq = s;
+        return 1;
+    }
+    return 0;
+}
+
+// Try to pull held-back pictures out of the decoder. `picture`/`out_seq`
+// hold the newest picture so far and are updated in place (same slot).
+static void drain_backlog(int slot, uint32_t newest, SceAvcdecPicture *picture, uint32_t *out_seq, int *have_picture)
+{
+    if (drain_state == DRAIN_BROKEN || param_sets_size == 0) {
+        return;
+    }
+
+    for (int i = 0; i < DRAIN_MAX_PER_CALL && held_pictures > 0; i++) {
+        SceAvcdecPicture drained;
+        int got = 0;
+        atomic_fetch_add(&stat_drain_calls, 1);
+        int ret = decode_one(param_sets, param_sets_size, 0xFFFFFFFF, slot, &drained, &got);
+
+        if (ret < 0) {
+            vpilog("Drain attempt failed: 0x%08X\n", ret);
+            if (++drain_fail_count >= DRAIN_GIVE_UP_FAILS) {
+                vpilog("Draining held pictures doesn't work here, falling back to IDR resync\n");
+                drain_state = DRAIN_BROKEN;
+            }
+            return;
+        }
+
+        uint32_t s;
+        if (!got || !picture_sequence(&drained, newest, &s) || (*have_picture && s <= *out_seq)) {
+            if (drain_state == DRAIN_UNTESTED && ++drain_noop_count >= DRAIN_GIVE_UP_NOOPS) {
+                vpilog("Decoder never returns held pictures for a parameter-set access unit, falling back to IDR resync\n");
+                drain_state = DRAIN_BROKEN;
+            }
+            return;
+        }
+
+        if (drain_state != DRAIN_WORKS) {
+            vpilog("Draining works: decoder returned held picture %u (newest fed %u)\n", s, newest);
+            drain_state = DRAIN_WORKS;
+        }
+        *picture = drained;
+        *out_seq = s;
+        *have_picture = 1;
+        held_pictures = newest - s;
+        atomic_fetch_add(&stat_drained, 1);
+    }
+}
+
 int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFrame *frame)
 {
     if (!decoder_created) {
@@ -226,93 +448,112 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFram
     }
     memcpy(es_buffer, data, size);
     memset(es_buffer + size, 0, ES_PADDING);
+    save_param_sets(data, size);
 
-    // Pick output slots nobody is using: up to MAX_PICTURES_PER_CALL, so the
-    // decoder can hand back a backlog at once. If the renderer is somehow
-    // holding all of them, we still have to decode (the next frames depend
-    // on this one), but we throw the picture away.
-    int slots[MAX_PICTURES_PER_CALL];
-    int slot_count = 0;
+    // Pick an output slot nobody is using. If the renderer is somehow holding
+    // all of them, we still have to decode (the next frames depend on this
+    // one), but we throw the picture away.
+    int slot = -1;
     {
         unsigned int busy = atomic_load(&busy_slots);
-        for (int i = 0; i < OUTPUT_SLOTS && slot_count < MAX_PICTURES_PER_CALL; i++) {
+        for (int i = 0; i < OUTPUT_SLOTS; i++) {
             if (!(busy & (1u << i))) {
-                slots[slot_count++] = i;
+                slot = i;
+                break;
             }
         }
     }
-    int drop = (slot_count == 0);
+    int drop = (slot < 0);
     if (drop) {
-        slots[0] = 0;
-        slot_count = 1;
+        slot = 0;
     }
 
-    SceAvcdecAu au;
-    memset(&au, 0, sizeof(au));
-    au.es.pBuf = es_buffer;
-    au.es.size = size;
     // Tag the access unit with a sequence number so we can tell which input
     // each output picture belongs to (i.e. how many frames the decoder holds)
     uint32_t seq = au_sequence++;
     au_arrival[seq % ARRIVAL_HISTORY] = arrival;
-    au.dts.lower = seq;
-    au.dts.upper = 0;
-    au.pts.lower = seq;
-    au.pts.upper = 0;
 
-    SceAvcdecPicture picture_storage[MAX_PICTURES_PER_CALL];
-    SceAvcdecPicture *pictures[MAX_PICTURES_PER_CALL];
-    for (int i = 0; i < slot_count; i++) {
-        uint8_t *slot_mem = picture_mem + slots[i] * SLOT_STRIDE;
-        SceAvcdecPicture *p = &picture_storage[i];
-        memset(p, 0, sizeof(*p));
-        p->size = sizeof(*p);
-        p->frame.pixelType = SCE_AVCDEC_PIXELFORMAT_YUV420_PACKED_RASTER;
-        p->frame.framePitch = CODED_WIDTH;
-        p->frame.frameWidth = CODED_WIDTH;
-        p->frame.frameHeight = CODED_HEIGHT;
-        p->frame.pPicture[0] = slot_mem;
-        p->frame.pPicture[1] = slot_mem + CODED_WIDTH * CODED_HEIGHT;
-        pictures[i] = p;
-    }
+    int64_t call_start = now_us();
+    int64_t since_previous = last_decode_us ? call_start - last_decode_us : -1;
+    last_decode_us = call_start;
 
-    SceAvcdecArrayPicture array_picture;
-    memset(&array_picture, 0, sizeof(array_picture));
-    array_picture.numOfElm = slot_count;
-    array_picture.pPicture = pictures;
-
-    SceUInt64 start = sceKernelGetProcessTimeWide();
-    atomic_store(&decode_started_us, start);
-    int ret = sceAvcdecDecode(&decoder, &au, &array_picture);
-    atomic_store(&decode_started_us, 0);
-    atomic_fetch_add(&stat_decode_us, sceKernelGetProcessTimeWide() - start);
+    SceAvcdecPicture picture;
+    int got = 0;
+    int ret = decode_one(es_buffer, size, seq, slot, &picture, &got);
 
     if (ret < 0) {
         atomic_fetch_add(&stat_errors, 1);
         return ret;
     }
 
-    if (array_picture.numOfOutput == 0) {
+    uint32_t out_seq = 0;
+    int have_picture = got && picture_sequence(&picture, seq, &out_seq);
+    if (!got) {
         atomic_fetch_add(&stat_no_output, 1);
+    }
+
+    // How many pictures the decoder is now holding back
+    unsigned int held_before = held_pictures;
+    if (have_picture) {
+        held_pictures = seq - out_seq;
+    } else if (!got) {
+        held_pictures++;
+    }
+
+    int trace = 0;
+    if (trace_calls_left > 0) {
+        trace_calls_left--;
+        trace = 1;
+    } else if ((!got || held_pictures > held_before) && trace_unusual_count < TRACE_UNUSUAL_MAX) {
+        trace_unusual_count++;
+        trace = 1;
+    }
+    if (trace) {
+        char nals[64];
+        describe_nals(data, size, nals, sizeof(nals));
+        vpilog("decoder trace: AU #%u, %u bytes, NAL types [%s], %.1f ms after previous call: %s, now holding %u\n",
+               seq, (unsigned int) size, nals, since_previous < 0 ? -1.0 : since_previous / 1000.0,
+               got ? (have_picture ? "returned a picture" : "returned an untagged picture") : "returned NO picture",
+               held_pictures);
+    }
+
+    // Catch up if the decoder is holding pictures back
+    if (held_pictures > 0) {
+        drain_backlog(slot, seq, &picture, &out_seq, &have_picture);
+        got = got || have_picture;
+    }
+
+    // If draining doesn't work, have the caller resync on an IDR frame
+    int64_t now = now_us();
+    if (held_pictures == 0) {
+        held_since_us = 0;
+    } else {
+        if (!held_since_us) {
+            held_since_us = now;
+        }
+        if (drain_state == DRAIN_BROKEN && !resync_useless
+            && now - held_since_us >= RESYNC_AFTER_US
+            && now - last_resync_us >= RESYNC_MIN_GAP_US) {
+            atomic_store(&resync_wanted, 1);
+        }
+    }
+
+    // A fresh decoder that immediately holds pictures back again makes
+    // resyncing pointless
+    if (resync_check_calls > 0) {
+        if (--resync_check_calls == 0 && held_pictures > 0) {
+            vpilog("Fresh decoder holds %u pictures right away, resyncing won't help; stopping resyncs\n", held_pictures);
+            resync_useless = 1;
+        }
+    }
+
+    if (!got) {
         return 0;
     }
 
-    // If several pictures came back, only the newest is worth showing
-    unsigned int newest = array_picture.numOfOutput - 1;
-    if (newest >= (unsigned int) slot_count) {
-        newest = slot_count - 1;
-    }
-    if (newest > 0) {
-        atomic_fetch_add(&stat_skipped, newest);
-    }
-    SceAvcdecPicture picture = picture_storage[newest];
-    int slot = slots[newest];
-    uint8_t *out = picture_mem + slot * SLOT_STRIDE;
-
     // Which input this picture came from
     int64_t picture_arrival = arrival;
-    uint32_t out_seq = picture.info.pts.lower;
-    if (picture.info.pts.upper == 0 && out_seq <= seq && seq - out_seq < ARRIVAL_HISTORY) {
+    if (have_picture) {
         unsigned int depth = seq - out_seq;
         picture_arrival = au_arrival[out_seq % ARRIVAL_HISTORY];
         atomic_fetch_add(&stat_depth_sum, depth);
@@ -326,6 +567,8 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFram
         atomic_fetch_add(&stat_dropped, 1);
         return 0;
     }
+
+    uint8_t *out = picture_mem + slot * SLOT_STRIDE;
 
     // Hand the slot to the rest of Vanilla without copying. The slot stays
     // reserved until the last AVFrame referencing it is released.
@@ -345,10 +588,40 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFram
     frame->linesize[0] = CODED_WIDTH;
     frame->linesize[1] = CODED_WIDTH;
     frame->pts = picture_arrival;
+    // Pipeline timestamps for the latency trace: when the decode call for
+    // this picture started and when the picture was ready
+    frame->pkt_dts = call_start;
+    frame->duration = now_us() - call_start;
+    frame->best_effort_timestamp = arrival;
 
     atomic_fetch_add(&stat_decoded, 1);
 
     return 1;
+}
+
+int vita_avcdec_wants_resync(void)
+{
+    return atomic_load(&resync_wanted);
+}
+
+int vita_avcdec_resync(void)
+{
+    unsigned int held = held_pictures;
+    atomic_store(&resync_wanted, 0);
+    last_resync_us = now_us();
+    atomic_fetch_add(&stat_resyncs, 1);
+    int ret = vita_avcdec_reset();
+    resync_check_calls = 3;
+    vpilog("Resynced decoder on an IDR frame (it was holding %u pictures)\n", held);
+    return ret;
+}
+
+void vita_avcdec_get_backlog_stats(unsigned int *drained, unsigned int *drain_calls, unsigned int *resyncs, int *drain_mode)
+{
+    *drained = atomic_exchange(&stat_drained, 0);
+    *drain_calls = atomic_exchange(&stat_drain_calls, 0);
+    *resyncs = atomic_load(&stat_resyncs);
+    *drain_mode = drain_state;
 }
 
 int vita_avcdec_reset(void)
@@ -368,6 +641,9 @@ int vita_avcdec_reset(void)
         return ret;
     }
     decoder_created = 1;
+    held_pictures = 0;
+    held_since_us = 0;
+    trace_calls_left = TRACE_CALLS_AFTER_CREATE;
     return 0;
 }
 

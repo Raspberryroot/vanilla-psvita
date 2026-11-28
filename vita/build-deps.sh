@@ -18,6 +18,7 @@ fi
 
 export PATH="$VITASDK/bin:$PATH"
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK="${1:-$PWD/vita-deps}"
 PREFIX="$VITASDK/arm-vita-eabi"
 TOOLCHAIN="$VITASDK/share/vita.toolchain.cmake"
@@ -67,6 +68,10 @@ build_zlib() {
 
 build_sdl2() {
     fetch SDL2 https://github.com/libsdl-org/SDL.git release-2.32.8
+    # Lets Vanilla time when frames actually reach the display
+    if ! git -C SDL2 apply --reverse --check "$SCRIPT_DIR/sdl2-vita-display-hook.patch" 2>/dev/null; then
+        git -C SDL2 apply "$SCRIPT_DIR/sdl2-vita-display-hook.patch"
+    fi
     cmake_build SDL2 -DSDL_TEST=OFF -DSDL_SHARED=OFF -DSDL_STATIC=ON
 }
 

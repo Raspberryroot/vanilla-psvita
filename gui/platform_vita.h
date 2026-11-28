@@ -4,6 +4,7 @@
 #ifdef __vita__
 
 #include <SDL.h>
+#include <libavutil/frame.h>
 
 #include "ui/ui.h"
 
@@ -46,6 +47,14 @@ void vpi_vita_frame_presented(void);
 
 // Time from a video frame reaching the frontend to it being presented
 void vpi_vita_record_frame_latency(int64_t us);
+
+// Latency trace of video frames through the Vita side, down to the vblank
+// where the display starts showing them. Call begin right before
+// SDL_RenderPresent (frame = the video frame being shown, or NULL for a
+// present without new video) and end right after it.
+int vpi_vita_trace_available(void);
+unsigned int vpi_vita_trace_begin_present(const AVFrame *frame, int64_t picked_up);
+void vpi_vita_trace_end_present(unsigned int tag);
 
 #define VITA_STAGE(s)       vpi_vita_stage((s), 1)
 #define VITA_LOOP_STAGE(s)  vpi_vita_stage((s), 0)

@@ -158,6 +158,9 @@ typedef struct {
     EGLImageKHR nvv4l2_egl_image;
 #endif
     uint64_t present_frame_sequence;
+#ifdef __vita__
+    int wake_on_new_frame; // in game: return from the tick wait for new video
+#endif
     Uint64 update_tick_origin;
     Uint64 update_tick_frequency;
     uint64_t update_tick;
@@ -2437,6 +2440,12 @@ static int render_android_video_texture(vui_sdl_context_t *sdl_ctx,
 }
 #endif
 
+#ifdef __vita__
+// When the main loop took the current/displayed video frame (latency trace)
+static int64_t vita_frame_picked_up = 0;
+static int64_t vita_held_picked_up = 0;
+#endif
+
 static Uint64 vui_sdl_tick_deadline(const vui_sdl_context_t *sdl_ctx,
                                     uint64_t tick)
 {
@@ -2481,6 +2490,17 @@ static void vui_sdl_wait_for_next_tick(vui_sdl_context_t *sdl_ctx)
             timeout.tv_nsec -= 1000000000L;
         }
 
+#ifdef __vita__
+        // Don't sit on a freshly decoded frame until the next render tick:
+        // go and draw it right away. (This tick isn't used up, so input
+        // polling keeps its rhythm.)
+        if (sdl_ctx->wake_on_new_frame
+            && vpi_present_frame_sequence != sdl_ctx->present_frame_sequence) {
+            sdl_ctx->update_tick--;
+            break;
+        }
+#endif
+
         pthread_cond_timedwait(&vpi_present_frame_cond, &vpi_present_frame_mutex, &timeout);
     }
     pthread_mutex_unlock(&vpi_present_frame_mutex);
@@ -2503,6 +2523,23 @@ int vui_update_sdl(vui_context_t *vui)
         sdl_ctx->update_tick_origin = SDL_GetPerformanceCounter();
     }
     int render_tick = sdl_ctx->update_tick % VUI_RENDER_TICK_DIVISOR == 0;
+#ifdef __vita__
+    // In game, draw whenever a new video frame is ready instead of on a fixed
+    // tick (saves up to a frame of latency). The regular tick still redraws
+    // if no video arrives, e.g. for menus and notifications.
+    sdl_ctx->wake_on_new_frame = vui->game_mode;
+    if (vui->game_mode) {
+        static Uint64 last_video_render = 0;
+        Uint64 now_counter = SDL_GetPerformanceCounter();
+        int new_video = vpi_present_frame_sequence != sdl_ctx->present_frame_sequence;
+        if (new_video) {
+            render_tick = 1;
+            last_video_render = now_counter;
+        } else if (render_tick && now_counter - last_video_render < sdl_ctx->update_tick_frequency / 40) {
+            render_tick = 0;
+        }
+    }
+#endif
 
     SDL_Renderer *renderer = sdl_ctx->renderer;
 
@@ -2554,6 +2591,9 @@ int vui_update_sdl(vui_context_t *vui)
             && sdl_ctx->present_frame_sequence != vpi_present_frame_sequence
             && vpi_present_frame->format != -1) {
 			av_frame_move_ref(sdl_ctx->frame, vpi_present_frame);
+#ifdef __vita__
+            vita_frame_picked_up = av_gettime_relative();
+#endif
 		}
         sdl_ctx->present_frame_sequence = vpi_present_frame_sequence;
         pthread_mutex_unlock(&vpi_present_frame_mutex);
@@ -2655,6 +2695,9 @@ int vui_update_sdl(vui_context_t *vui)
 
 			av_frame_unref(sdl_ctx->held_frame);
 			av_frame_move_ref(sdl_ctx->held_frame, sdl_ctx->frame);
+#ifdef __vita__
+            vita_held_picked_up = vita_frame_picked_up;
+#endif
         }
 
 #ifdef ANDROID
@@ -2835,16 +2878,23 @@ int vui_update_sdl(vui_context_t *vui)
 
         // Flip surfaces
         VITA_LOOP_STAGE("main loop: presenting");
+#ifdef __vita__
+        // First time this video frame goes on screen?
+        static int64_t last_presented_pts = AV_NOPTS_VALUE;
+        int vita_new_video = 0;
+        if (vui->game_mode && sdl_ctx->held_frame->format != -1) {
+            int64_t pts = sdl_ctx->held_frame->pts;
+            vita_new_video = pts != AV_NOPTS_VALUE && pts != last_presented_pts;
+            if (vita_new_video) last_presented_pts = pts;
+        }
+        unsigned int vita_trace_tag = vpi_vita_trace_begin_present(vita_new_video ? sdl_ctx->held_frame : NULL, vita_held_picked_up);
+#endif
         SDL_RenderPresent(renderer);
 #ifdef __vita__
+        vpi_vita_trace_end_present(vita_trace_tag);
         vpi_vita_frame_presented();
-        if (vui->game_mode && sdl_ctx->held_frame->format != -1) {
-            static int64_t last_presented_pts = AV_NOPTS_VALUE;
-            int64_t pts = sdl_ctx->held_frame->pts;
-            if (pts != AV_NOPTS_VALUE && pts != last_presented_pts) {
-                vpi_vita_record_frame_latency(av_gettime_relative() - pts);
-                last_presented_pts = pts;
-            }
+        if (vita_new_video) {
+            vpi_vita_record_frame_latency(av_gettime_relative() - sdl_ctx->held_frame->pts);
         }
 #endif
     }

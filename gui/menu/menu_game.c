@@ -1022,6 +1022,7 @@ static void vpi_decode_loop_vita(vpi_decode_state_t *s)
     int need_idr = 1;
     unsigned int error_count = 0;
     unsigned int errors_since_success = 0;
+    int resync_pending = 0;
 
     while (s->thread_running) {
         // sceAvcdecDecode is synchronous, so we can always wait for packets
@@ -1041,6 +1042,22 @@ static void vpi_decode_loop_vita(vpi_decode_state_t *s)
                 continue;
             }
             need_idr = 0;
+        }
+
+        // The decoder is holding pictures back (adding latency) and couldn't
+        // be drained: ask for an IDR frame and start a fresh decoder on it.
+        // Until it arrives, keep decoding normally.
+        if (vita_avcdec_wants_resync()) {
+            // (asked again every half second in case the request got lost)
+            if (resync_pending++ % 30 == 0) {
+                vanilla_request_idr();
+            }
+            if (vpi_is_idr_access_unit(pkt->data, pkt->size)) {
+                resync_pending = 0;
+                vita_avcdec_resync();
+            }
+        } else {
+            resync_pending = 0;
         }
 
         int ret = vita_avcdec_decode(pkt->data, pkt->size, pkt->pts, s->frame);
