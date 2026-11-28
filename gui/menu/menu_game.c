@@ -1020,7 +1020,12 @@ static void vpi_decode_loop_vita(vpi_decode_state_t *s)
         if (ret > 0) {
             vpi_publish_decoded_frame(s);
         } else if (ret < 0) {
-            vpilog("sceAvcdecDecode failed: 0x%08X\n", ret);
+            // Rate-limited: writing the log to the memory card is slow
+            static unsigned int error_count = 0;
+            if (error_count < 10 || error_count % 300 == 0) {
+                vpilog("sceAvcdecDecode failed: 0x%08X (%u errors so far)\n", ret, error_count + 1);
+            }
+            error_count++;
             vanilla_request_idr();
         }
     }

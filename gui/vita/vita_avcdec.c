@@ -1,7 +1,9 @@
 #include "vita_avcdec.h"
 
+#include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/videodec.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -19,7 +21,16 @@
 // Input buffers get a little zero padding after the bitstream
 #define ES_PADDING       64
 
-#define ALIGN_1MB(x)     (((x) + 0xFFFFF) & ~0xFFFFF)
+// NV12 output: full-resolution Y plane followed by the interleaved UV plane
+#define PICTURE_SIZE     (CODED_WIDTH * CODED_HEIGHT * 3 / 2)
+
+// Decoded pictures are handed to the renderer without copying them, so we
+// need several: one being decoded, one waiting to be displayed and one the
+// renderer is still holding. One extra for safety.
+#define OUTPUT_SLOTS     4
+
+#define ALIGN(x, a)      (((x) + ((a) - 1)) & ~((a) - 1))
+#define SLOT_STRIDE      ALIGN(PICTURE_SIZE, 256 * 1024)
 
 static SceAvcdecCtrl decoder;
 static SceUID decoder_mem_uid = -1;
@@ -30,9 +41,18 @@ static size_t es_buffer_size = 0;
 static int library_initialized = 0;
 static int decoder_created = 0;
 
+// Bit N set = slot N is referenced by an AVFrame somewhere in Vanilla
+static _Atomic unsigned int busy_slots = 0;
+
+// Statistics for the diagnostic log
+static _Atomic unsigned int stat_decoded = 0;
+static _Atomic unsigned int stat_dropped = 0;
+static _Atomic unsigned int stat_errors = 0;
+static _Atomic unsigned long long stat_decode_us = 0;
+
 static SceUID alloc_phycont(const char *name, size_t size, void **base)
 {
-    SceUID uid = sceKernelAllocMemBlock(name, SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, ALIGN_1MB(size), NULL);
+    SceUID uid = sceKernelAllocMemBlock(name, SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, ALIGN(size, 1024 * 1024), NULL);
     if (uid < 0) {
         return uid;
     }
@@ -88,7 +108,7 @@ int vita_avcdec_open(void)
         vpilog("Failed to allocate %u bytes of decoder memory: 0x%08X\n", info.frameMemSize, ret);
         goto fail;
     }
-    decoder.frameBuf.size = ALIGN_1MB(info.frameMemSize);
+    decoder.frameBuf.size = ALIGN(info.frameMemSize, 1024 * 1024);
 
     ret = sceAvcdecCreateDecoder(SCE_VIDEODEC_TYPE_HW_AVCDEC, &decoder, &query);
     if (ret < 0) {
@@ -97,23 +117,42 @@ int vita_avcdec_open(void)
     }
     decoder_created = 1;
 
-    // NV12 output: full-resolution Y plane followed by interleaved UV plane
-    size_t picture_size = CODED_WIDTH * CODED_HEIGHT * 3 / 2;
-    picture_mem_uid = alloc_phycont("vanilla_avcdec_out", picture_size, (void **) &picture_mem);
+    // Output memory may still be around from the previous session (see
+    // vita_avcdec_close), in which case it's reused as-is
     if (picture_mem_uid < 0) {
-        ret = picture_mem_uid;
-        vpilog("Failed to allocate decoder output memory: 0x%08X\n", ret);
-        goto fail;
+        picture_mem_uid = alloc_phycont("vanilla_avcdec_out", SLOT_STRIDE * OUTPUT_SLOTS, (void **) &picture_mem);
+        if (picture_mem_uid < 0) {
+            ret = picture_mem_uid;
+            vpilog("Failed to allocate decoder output memory: 0x%08X\n", ret);
+            goto fail;
+        }
     }
 
-    vpilog("Vita hardware decoder ready (%ux%u, %u bytes frame memory)\n",
-           CODED_WIDTH, CODED_HEIGHT, info.frameMemSize);
+    vpilog("Vita hardware decoder ready (%ux%u, %u bytes frame memory, %d output slots)\n",
+           CODED_WIDTH, CODED_HEIGHT, info.frameMemSize, OUTPUT_SLOTS);
 
     return 0;
 
 fail:
     vita_avcdec_close();
     return ret < 0 ? ret : -1;
+}
+
+static void release_slot(void *opaque, uint8_t *data)
+{
+    unsigned int bit = 1u << (unsigned int) (uintptr_t) opaque;
+    atomic_fetch_and(&busy_slots, ~bit);
+}
+
+static int find_free_slot(void)
+{
+    unsigned int busy = atomic_load(&busy_slots);
+    for (int i = 0; i < OUTPUT_SLOTS; i++) {
+        if (!(busy & (1u << i))) {
+            return i;
+        }
+    }
+    return -1;
 }
 
 int vita_avcdec_decode(const uint8_t *data, size_t size, AVFrame *frame)
@@ -136,6 +175,16 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, AVFrame *frame)
     memcpy(es_buffer, data, size);
     memset(es_buffer + size, 0, ES_PADDING);
 
+    // Pick an output slot nobody is using. If the renderer is somehow
+    // holding all of them, we still have to decode (the next frames depend
+    // on this one), but we throw the picture away.
+    int slot = find_free_slot();
+    int drop = (slot < 0);
+    if (drop) {
+        slot = 0;
+    }
+    uint8_t *out = picture_mem + slot * SLOT_STRIDE;
+
     SceAvcdecAu au;
     memset(&au, 0, sizeof(au));
     au.es.pBuf = es_buffer;
@@ -152,8 +201,8 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, AVFrame *frame)
     picture.frame.framePitch = CODED_WIDTH;
     picture.frame.frameWidth = CODED_WIDTH;
     picture.frame.frameHeight = CODED_HEIGHT;
-    picture.frame.pPicture[0] = picture_mem;
-    picture.frame.pPicture[1] = picture_mem + CODED_WIDTH * CODED_HEIGHT;
+    picture.frame.pPicture[0] = out;
+    picture.frame.pPicture[1] = out + CODED_WIDTH * CODED_HEIGHT;
 
     SceAvcdecPicture *pictures = &picture;
     SceAvcdecArrayPicture array_picture;
@@ -161,8 +210,12 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, AVFrame *frame)
     array_picture.numOfElm = 1;
     array_picture.pPicture = &pictures;
 
+    SceUInt64 start = sceKernelGetProcessTimeWide();
     int ret = sceAvcdecDecode(&decoder, &au, &array_picture);
+    atomic_fetch_add(&stat_decode_us, sceKernelGetProcessTimeWide() - start);
+
     if (ret < 0) {
+        atomic_fetch_add(&stat_errors, 1);
         return ret;
     }
 
@@ -170,26 +223,30 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, AVFrame *frame)
         return 0;
     }
 
-    // Copy the visible area into a regular (cached) NV12 frame
+    if (drop) {
+        atomic_fetch_add(&stat_dropped, 1);
+        return 0;
+    }
+
+    // Hand the slot to the rest of Vanilla without copying. The slot stays
+    // reserved until the last AVFrame referencing it is released.
     av_frame_unref(frame);
+    AVBufferRef *buf = av_buffer_create(out, PICTURE_SIZE, release_slot, (void *) (uintptr_t) slot, AV_BUFFER_FLAG_READONLY);
+    if (!buf) {
+        return SCE_AVCDEC_ERROR_OUT_OF_MEMORY;
+    }
+    atomic_fetch_or(&busy_slots, 1u << slot);
+
+    frame->buf[0] = buf;
     frame->format = AV_PIX_FMT_NV12;
     frame->width = GAMEPAD_WIDTH;
     frame->height = GAMEPAD_HEIGHT;
-    if (av_frame_get_buffer(frame, 0) < 0) {
-        return SCE_AVCDEC_ERROR_OUT_OF_MEMORY;
-    }
+    frame->data[0] = out;
+    frame->data[1] = out + CODED_WIDTH * CODED_HEIGHT;
+    frame->linesize[0] = CODED_WIDTH;
+    frame->linesize[1] = CODED_WIDTH;
 
-    const uint8_t *src_y = picture.frame.pPicture[0];
-    const uint8_t *src_uv = picture.frame.pPicture[1];
-    const int pitch = picture.frame.framePitch;
-
-    for (int y = 0; y < GAMEPAD_HEIGHT; y++) {
-        memcpy(frame->data[0] + y * frame->linesize[0], src_y + y * pitch, GAMEPAD_WIDTH);
-    }
-    for (int y = 0; y < GAMEPAD_HEIGHT / 2; y++) {
-        // Interleaved UV: one byte pair per two luma columns
-        memcpy(frame->data[1] + y * frame->linesize[1], src_uv + y * pitch, GAMEPAD_WIDTH + (GAMEPAD_WIDTH & 1));
-    }
+    atomic_fetch_add(&stat_decoded, 1);
 
     return 1;
 }
@@ -206,7 +263,11 @@ void vita_avcdec_close(void)
         decoder_mem_uid = -1;
     }
 
-    if (picture_mem_uid >= 0) {
+    // Frames handed out may still reference the output memory (e.g. the
+    // renderer's last displayed frame), so only free it once they're gone.
+    // This is a small, fixed allocation, so if they're still around we just
+    // keep it for the next session.
+    if (picture_mem_uid >= 0 && atomic_load(&busy_slots) == 0) {
         sceKernelFreeMemBlock(picture_mem_uid);
         picture_mem_uid = -1;
         picture_mem = NULL;
@@ -220,4 +281,12 @@ void vita_avcdec_close(void)
     free(es_buffer);
     es_buffer = NULL;
     es_buffer_size = 0;
+}
+
+void vita_avcdec_get_stats(unsigned int *decoded, unsigned int *dropped, unsigned int *errors, unsigned long long *decode_us)
+{
+    *decoded = atomic_load(&stat_decoded);
+    *dropped = atomic_load(&stat_dropped);
+    *errors = atomic_load(&stat_errors);
+    *decode_us = atomic_load(&stat_decode_us);
 }

@@ -117,9 +117,20 @@ int create_socket(int *socket_out, in_port_t port, int pipe)
 
 #ifdef __vita__
     // The Vita's default UDP receive buffer is small enough that bursts of
-    // video packets (e.g. IDR frames) get dropped
-    int rcvbuf = 512 * 1024;
-    setsockopt(skt, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    // video packets (e.g. IDR frames) get dropped. Use the largest size the
+    // network stack accepts.
+    {
+        static const int sizes[] = {1024 * 1024, 512 * 1024, 256 * 1024, 128 * 1024};
+        int applied = 0;
+        for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+            int rcvbuf = sizes[i];
+            if (setsockopt(skt, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)) == 0) {
+                applied = rcvbuf;
+                break;
+            }
+        }
+        vanilla_log("Socket on port %u: receive buffer %i KB", port, applied / 1024);
+    }
 #endif
 
     // int buf_sz = 16777216;

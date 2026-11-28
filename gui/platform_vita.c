@@ -11,6 +11,7 @@
 #include <vanilla.h>
 
 #include "menu/menu.h"
+#include "vita/vita_avcdec.h"
 #include "ui/ui_priv.h"
 #include "ui/ui_util.h"
 
@@ -79,7 +80,12 @@ static void log_line(const char *prefix, const char *msg)
     if (len == 0 || msg[len - 1] != '\n') {
         fputc('\n', log_file);
     }
-    fflush(log_file);
+    // Writing to the memory card is slow, and libvanilla logs things like
+    // lost packets from its network threads. Flush every line during startup
+    // (in case of a crash), afterwards the watchdog flushes periodically.
+    if (ms < 10000) {
+        fflush(log_file);
+    }
     if (log_mutex) SDL_UnlockMutex(log_mutex);
 }
 
@@ -91,19 +97,54 @@ static void sdl_log_output(void *userdata, int category, SDL_LogPriority priorit
     log_line(category == SDL_LOG_CATEGORY_APPLICATION ? prefix : "SDL ", message);
 }
 
+// Implemented in ui_sdl.c
+void vui_sdl_vita_audio_stats(unsigned int *underruns, unsigned int *skips);
+
 static void *watchdog_main(void *arg)
 {
+    const unsigned int INTERVAL_S = 2;
     Uint32 last_frames = 0;
+    unsigned int last_decoded = 0, last_dropped = 0, last_errors = 0;
+    unsigned long long last_decode_us = 0;
+    unsigned int last_underruns = 0, last_skips = 0;
+
     while (watchdog_running) {
-        sceKernelDelayThread(2 * 1000 * 1000);
+        sceKernelDelayThread(INTERVAL_S * 1000 * 1000);
         if (!watchdog_running) break;
 
         Uint32 frames = frames_presented;
-        char buf[256];
-        snprintf(buf, sizeof(buf), "heartbeat: %lu frames presented (+%lu), current stage: %s",
-                 (unsigned long) frames, (unsigned long) (frames - last_frames), current_stage);
+        unsigned int decoded, dropped, errors, underruns, skips;
+        unsigned long long decode_us;
+        vita_avcdec_get_stats(&decoded, &dropped, &errors, &decode_us);
+        vui_sdl_vita_audio_stats(&underruns, &skips);
+
+        unsigned int new_decoded = decoded - last_decoded;
+        unsigned int new_errors = errors - last_errors;
+        unsigned long long avg_decode_us = (new_decoded + new_errors)
+            ? (decode_us - last_decode_us) / (new_decoded + new_errors) : 0;
+
+        char buf[384];
+        snprintf(buf, sizeof(buf),
+                 "heartbeat: render %u fps, decode %u fps (avg %llu.%llu ms, %u dropped, %u errors), "
+                 "audio %u underruns %u skips, stage: %s",
+                 (unsigned) (frames - last_frames) / INTERVAL_S,
+                 new_decoded / INTERVAL_S,
+                 avg_decode_us / 1000, (avg_decode_us % 1000) / 100,
+                 dropped - last_dropped, new_errors,
+                 underruns - last_underruns, skips - last_skips,
+                 current_stage);
         log_line("", buf);
+        if (log_mutex) SDL_LockMutex(log_mutex);
+        if (log_file) fflush(log_file);
+        if (log_mutex) SDL_UnlockMutex(log_mutex);
+
         last_frames = frames;
+        last_decoded = decoded;
+        last_dropped = dropped;
+        last_errors = errors;
+        last_decode_us = decode_us;
+        last_underruns = underruns;
+        last_skips = skips;
     }
     return NULL;
 }
@@ -130,10 +171,16 @@ void vpi_vita_init(void)
     scePowerSetGpuClockFrequency(222);
     scePowerSetGpuXbarClockFrequency(166);
 
+    // Let the power manager know Wi-Fi is in active use
+    scePowerSetUsingWireless(SCE_TRUE);
+
     sceIoMkdir(VITA_DATA_DIR, 0777);
 
     log_mutex = SDL_CreateMutex();
     log_file = fopen(VITA_LOG_FILE, "w");
+    if (log_file) {
+        setvbuf(log_file, NULL, _IOFBF, 64 * 1024);
+    }
 
     SDL_LogSetOutputFunction(sdl_log_output, NULL);
     SDL_LogSetAllPriority(SDL_LOG_PRIORITY_INFO);

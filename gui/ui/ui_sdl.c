@@ -67,6 +67,10 @@
 
 #include "platform_vita.h"
 
+#ifdef __vita__
+#include <psp2/kernel/dmac.h>
+#endif
+
 #if defined(ANDROID) || defined(__ANDROID__)
 // TODO
 #elif defined(__linux__)
@@ -77,7 +81,27 @@
 #define PW_CHAR_SIZE 20
 #define PW_CHAR_PAD 2
 #define AUDIO_BUFFER_SIZE 1664 // Wii U never deviates from this so we can hardcode it
+#ifdef __vita__
+// On the Vita, audio arrives through a PC running vanilla-pipe and then over
+// 2.4 GHz Wi-Fi, so packets arrive with a lot more jitter than on a direct
+// connection. Keep a small jitter buffer: after running dry, wait until a few
+// packets are queued before playing again, and drop backlog beyond a limit so
+// latency can't creep up. Each packet is ~8.7 ms of audio.
+#define AUDIO_BUFFER_COUNT 32
+#define AUDIO_PREBUFFER 3
+#define AUDIO_MAX_QUEUED 10
+
+static _Atomic unsigned int vita_audio_underruns = 0;
+static _Atomic unsigned int vita_audio_skips = 0;
+
+void vui_sdl_vita_audio_stats(unsigned int *underruns, unsigned int *skips)
+{
+    *underruns = atomic_load(&vita_audio_underruns);
+    *skips = atomic_load(&vita_audio_skips);
+}
+#else
 #define AUDIO_BUFFER_COUNT 4
+#endif
 
 // Our tick rate is 180Hz, which matches the original gamepad input rate.
 // Our render tick rate is 60Hz (or 1/3 the input tick rate).
@@ -148,6 +172,9 @@ typedef struct {
 
     _Atomic size_t audio_wseq;
     _Atomic size_t audio_rseq;
+#ifdef __vita__
+    int audio_priming;
+#endif
 
 	Uint32 last_power_state_check;
 	vui_power_state_t last_power_state;
@@ -527,6 +554,43 @@ void audio_callback(void *userdata, Uint8 *stream, int len)
 
     size_t r = atomic_load_explicit(&sdl_ctx->audio_rseq, memory_order_relaxed);
     size_t w = atomic_load_explicit(&sdl_ctx->audio_wseq, memory_order_acquire);
+#ifdef __vita__
+    {
+        size_t queued = w - r;
+        if (queued >= AUDIO_BUFFER_COUNT) {
+            // Producer lapped us, oldest packets were overwritten
+            r = w - AUDIO_BUFFER_COUNT + 1;
+            queued = w - r;
+            atomic_fetch_add(&vita_audio_skips, 1);
+        }
+
+        if (sdl_ctx->audio_priming && queued < AUDIO_PREBUFFER) {
+            // Still refilling the jitter buffer
+            memset(stream, 0, len);
+            atomic_store_explicit(&sdl_ctx->audio_rseq, r, memory_order_release);
+            return;
+        }
+        sdl_ctx->audio_priming = 0;
+
+        if (queued > AUDIO_MAX_QUEUED) {
+            // Too much latency built up, skip ahead
+            r = w - AUDIO_PREBUFFER;
+            atomic_fetch_add(&vita_audio_skips, 1);
+        }
+
+        if (r == w) {
+            // Ran dry, refill the jitter buffer before playing again
+            memset(stream, 0, len);
+            sdl_ctx->audio_priming = 1;
+            atomic_fetch_add(&vita_audio_underruns, 1);
+        } else {
+            memcpy(stream, sdl_ctx->audio_buffer[r % AUDIO_BUFFER_COUNT], len);
+            r++;
+        }
+        atomic_store_explicit(&sdl_ctx->audio_rseq, r, memory_order_release);
+        return;
+    }
+#endif
     if (r != w) {
         size_t min = w - AUDIO_BUFFER_COUNT + 1;
         if (r < min) {
@@ -1000,6 +1064,9 @@ int vui_init_sdl(vui_context_t *ctx, int fullscreen)
 		// Set up buffers
         atomic_store(&sdl_ctx->audio_wseq, 0);
         atomic_store(&sdl_ctx->audio_rseq, 0);
+#ifdef __vita__
+        sdl_ctx->audio_priming = 1;
+#endif
 
 		// Set up handler for audio submitted from VPI to VUI
         ctx->audio_handler = vui_sdl_audio_handler;
@@ -2005,6 +2072,31 @@ int get_texture_from_nv12_frame(vui_sdl_context_t *sdl_ctx, AVFrame *f)
 		}
 	}
 
+#ifdef __vita__
+	// Hardware-decoded pictures have contiguous Y/UV planes with the same
+	// pitch as the texture, so the whole picture can be moved into texture
+	// memory with a single DMA transfer instead of two CPU copies
+	if (f->linesize[0] == f->linesize[1]
+		&& f->data[1] == f->data[0] + (size_t) f->linesize[0] * f->height) {
+		void *pixels;
+		int pitch;
+		if (SDL_LockTexture(sdl_ctx->game_tex, NULL, &pixels, &pitch) == 0) {
+			int done = 0;
+			if (pitch == f->linesize[0]) {
+				size_t size = (size_t) pitch * f->height * 3 / 2;
+				if (sceDmacMemcpy(pixels, f->data[0], size) < 0) {
+					memcpy(pixels, f->data[0], size);
+				}
+				done = 1;
+			}
+			SDL_UnlockTexture(sdl_ctx->game_tex);
+			if (done) {
+				return 1;
+			}
+		}
+	}
+#endif
+
 	int ret = SDL_UpdateNVTexture(sdl_ctx->game_tex, NULL,
 						f->data[0], f->linesize[0],
 						f->data[1], f->linesize[1]);
@@ -2578,6 +2670,22 @@ int vui_update_sdl(vui_context_t *vui)
         int sdl_handles_final_blit = 1;
 #ifdef VANILLA_DRM_KMS_AVAILABLE
         sdl_handles_final_blit = !sdl_ctx->fast_drm_active;
+#endif
+#ifdef __vita__
+        // Fast path: while just playing (no menu or notification on screen),
+        // draw the video straight to the screen instead of compositing it
+        // into an intermediate texture first. Switching render targets is
+        // comparatively expensive on the Vita's GPU.
+        int direct_video = 0;
+        if (render_tick && sdl_ctx->game_tex && !vui->show_hud && !sdl_ctx->toast_tex) {
+            int cur_toast;
+            vpi_get_toast(&cur_toast, 0, 0, 0);
+            direct_video = (cur_toast == sdl_ctx->last_shown_toast);
+        }
+        if (direct_video) {
+            main_tex = sdl_ctx->game_tex;
+            sdl_frame_ready = 1;
+        } else
 #endif
         if (render_tick && sdl_handles_final_blit) {
             main_tex = vui_sdl_get_layer_texture(vui, renderer, MAX_BUTTON_COUNT - 1); // Get last texture so we can still draw HUD from layer 0

@@ -8,9 +8,10 @@
 /**
  * PlayStation Vita hardware H.264 decoder (sceAvcdec).
  *
- * The Vita's codec engine decodes into physically contiguous memory, which we
- * then copy into a regular NV12 AVFrame so the rest of Vanilla (rendering,
- * screenshots) can treat it like any other CPU frame.
+ * The Vita's codec engine decodes into physically contiguous memory. Decoded
+ * pictures are handed out as NV12 AVFrames pointing straight at that memory
+ * (no copy); the Y and UV planes are contiguous, so the renderer can move a
+ * whole picture into a texture with a single DMA transfer.
  */
 
 // Initializes the decoder for the Wii U gamepad stream (854x480).
@@ -25,5 +26,8 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, AVFrame *frame);
 // Releases all decoder resources. Safe to call if open failed or was never
 // called.
 void vita_avcdec_close(void);
+
+// Cumulative statistics for diagnostics
+void vita_avcdec_get_stats(unsigned int *decoded, unsigned int *dropped, unsigned int *errors, unsigned long long *decode_us);
 
 #endif // VANILLA_VITA_AVCDEC_H
