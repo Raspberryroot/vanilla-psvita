@@ -1021,6 +1021,7 @@ static void vpi_decode_loop_vita(vpi_decode_state_t *s)
     // wrong, feed it nothing until a clean IDR frame arrives.
     int need_idr = 1;
     unsigned int error_count = 0;
+    unsigned int errors_since_success = 0;
 
     while (s->thread_running) {
         // sceAvcdecDecode is synchronous, so we can always wait for packets
@@ -1046,8 +1047,17 @@ static void vpi_decode_loop_vita(vpi_decode_state_t *s)
         av_packet_free(&pkt);
 
         if (ret > 0) {
+            errors_since_success = 0;
             vpi_publish_decoded_frame(s);
         } else if (ret < 0) {
+            // The decoder is configured with as few reference frames as
+            // possible for low latency. If it never manages a picture,
+            // that's probably too few, so try the next larger setting.
+            if (++errors_since_success >= 10) {
+                errors_since_success = 0;
+                vita_avcdec_escalate();
+            }
+
             // Rate-limited: writing the log to the memory card is slow
             if (error_count < 10 || error_count % 300 == 0) {
                 vpilog("sceAvcdecDecode failed: 0x%08X (%u errors so far), resetting decoder\n", ret, error_count + 1);

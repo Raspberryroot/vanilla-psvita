@@ -15,8 +15,16 @@
 #define CODED_WIDTH      864
 #define CODED_HEIGHT     480
 
-// The stream only uses one reference frame, but leave some headroom
-#define REF_FRAMES       4
+// The decoder holds back (roughly) numOfRefFrames + 1 pictures before
+// returning them, so ask for as few as the stream needs: libvanilla's SPS
+// declares max_num_ref_frames = 1. If a setting turns out not to work,
+// escalate to the next one.
+static const unsigned int REF_FRAME_OPTIONS[] = {1, 2, 4};
+#define REF_FRAME_OPTION_COUNT (sizeof(REF_FRAME_OPTIONS) / sizeof(REF_FRAME_OPTIONS[0]))
+static unsigned int ref_option = 0;
+
+// Most pictures we let the decoder return per call (to catch up on backlog)
+#define MAX_PICTURES_PER_CALL 2
 
 // Input buffers get a little zero padding after the bitstream
 #define ES_PADDING       64
@@ -66,6 +74,7 @@ static _Atomic unsigned int stat_depth_sum = 0;
 static _Atomic unsigned int stat_depth_count = 0;
 static _Atomic unsigned int stat_depth_max = 0;
 static _Atomic unsigned int stat_no_output = 0;
+static _Atomic unsigned int stat_skipped = 0;
 
 static uint32_t au_sequence = 0;
 static int64_t au_arrival[ARRIVAL_HISTORY];
@@ -86,18 +95,16 @@ static SceUID alloc_phycont(const char *name, size_t size, void **base)
     return uid;
 }
 
-int vita_avcdec_open(void)
+static int open_with_refs(unsigned int refs)
 {
     int ret;
-
-    vita_avcdec_close();
 
     SceVideodecQueryInitInfoHwAvcdec init;
     memset(&init, 0, sizeof(init));
     init.size = sizeof(init);
     init.horizontal = CODED_WIDTH;
     init.vertical = CODED_HEIGHT;
-    init.numOfRefFrames = REF_FRAMES;
+    init.numOfRefFrames = refs;
     init.numOfStreams = 1;
 
     // Ask the decoder to hand pictures back as soon as possible instead of
@@ -154,8 +161,8 @@ int vita_avcdec_open(void)
         }
     }
 
-    vpilog("Vita hardware decoder ready (%ux%u, %u bytes frame memory, %d output slots)\n",
-           CODED_WIDTH, CODED_HEIGHT, info.frameMemSize, OUTPUT_SLOTS);
+    vpilog("Vita hardware decoder ready (%ux%u, %u reference frames, %u bytes frame memory, %d output slots)\n",
+           CODED_WIDTH, CODED_HEIGHT, refs, info.frameMemSize, OUTPUT_SLOTS);
 
     return 0;
 
@@ -164,21 +171,38 @@ fail:
     return ret < 0 ? ret : -1;
 }
 
+int vita_avcdec_open(void)
+{
+    vita_avcdec_close();
+
+    int ret = -1;
+    for (; ref_option < REF_FRAME_OPTION_COUNT; ref_option++) {
+        ret = open_with_refs(REF_FRAME_OPTIONS[ref_option]);
+        if (ret == 0) {
+            return 0;
+        }
+        vpilog("Decoder setup with %u reference frames failed (0x%08X)\n", REF_FRAME_OPTIONS[ref_option], ret);
+    }
+
+    // Nothing worked; start from the beginning next time
+    ref_option = 0;
+    return ret;
+}
+
+int vita_avcdec_escalate(void)
+{
+    if (ref_option + 1 >= REF_FRAME_OPTION_COUNT) {
+        return -1;
+    }
+    ref_option++;
+    vpilog("Decoder keeps failing, retrying with %u reference frames\n", REF_FRAME_OPTIONS[ref_option]);
+    return vita_avcdec_open();
+}
+
 static void release_slot(void *opaque, uint8_t *data)
 {
     unsigned int bit = 1u << (unsigned int) (uintptr_t) opaque;
     atomic_fetch_and(&busy_slots, ~bit);
-}
-
-static int find_free_slot(void)
-{
-    unsigned int busy = atomic_load(&busy_slots);
-    for (int i = 0; i < OUTPUT_SLOTS; i++) {
-        if (!(busy & (1u << i))) {
-            return i;
-        }
-    }
-    return -1;
 }
 
 int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFrame *frame)
@@ -201,15 +225,25 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFram
     memcpy(es_buffer, data, size);
     memset(es_buffer + size, 0, ES_PADDING);
 
-    // Pick an output slot nobody is using. If the renderer is somehow
+    // Pick output slots nobody is using: up to MAX_PICTURES_PER_CALL, so the
+    // decoder can hand back a backlog at once. If the renderer is somehow
     // holding all of them, we still have to decode (the next frames depend
     // on this one), but we throw the picture away.
-    int slot = find_free_slot();
-    int drop = (slot < 0);
-    if (drop) {
-        slot = 0;
+    int slots[MAX_PICTURES_PER_CALL];
+    int slot_count = 0;
+    {
+        unsigned int busy = atomic_load(&busy_slots);
+        for (int i = 0; i < OUTPUT_SLOTS && slot_count < MAX_PICTURES_PER_CALL; i++) {
+            if (!(busy & (1u << i))) {
+                slots[slot_count++] = i;
+            }
+        }
     }
-    uint8_t *out = picture_mem + slot * SLOT_STRIDE;
+    int drop = (slot_count == 0);
+    if (drop) {
+        slots[0] = 0;
+        slot_count = 1;
+    }
 
     SceAvcdecAu au;
     memset(&au, 0, sizeof(au));
@@ -224,21 +258,26 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFram
     au.pts.lower = seq;
     au.pts.upper = 0;
 
-    SceAvcdecPicture picture;
-    memset(&picture, 0, sizeof(picture));
-    picture.size = sizeof(picture);
-    picture.frame.pixelType = SCE_AVCDEC_PIXELFORMAT_YUV420_PACKED_RASTER;
-    picture.frame.framePitch = CODED_WIDTH;
-    picture.frame.frameWidth = CODED_WIDTH;
-    picture.frame.frameHeight = CODED_HEIGHT;
-    picture.frame.pPicture[0] = out;
-    picture.frame.pPicture[1] = out + CODED_WIDTH * CODED_HEIGHT;
+    SceAvcdecPicture picture_storage[MAX_PICTURES_PER_CALL];
+    SceAvcdecPicture *pictures[MAX_PICTURES_PER_CALL];
+    for (int i = 0; i < slot_count; i++) {
+        uint8_t *slot_mem = picture_mem + slots[i] * SLOT_STRIDE;
+        SceAvcdecPicture *p = &picture_storage[i];
+        memset(p, 0, sizeof(*p));
+        p->size = sizeof(*p);
+        p->frame.pixelType = SCE_AVCDEC_PIXELFORMAT_YUV420_PACKED_RASTER;
+        p->frame.framePitch = CODED_WIDTH;
+        p->frame.frameWidth = CODED_WIDTH;
+        p->frame.frameHeight = CODED_HEIGHT;
+        p->frame.pPicture[0] = slot_mem;
+        p->frame.pPicture[1] = slot_mem + CODED_WIDTH * CODED_HEIGHT;
+        pictures[i] = p;
+    }
 
-    SceAvcdecPicture *pictures = &picture;
     SceAvcdecArrayPicture array_picture;
     memset(&array_picture, 0, sizeof(array_picture));
-    array_picture.numOfElm = 1;
-    array_picture.pPicture = &pictures;
+    array_picture.numOfElm = slot_count;
+    array_picture.pPicture = pictures;
 
     SceUInt64 start = sceKernelGetProcessTimeWide();
     atomic_store(&decode_started_us, start);
@@ -251,10 +290,22 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFram
         return ret;
     }
 
-    if (array_picture.numOfOutput != 1) {
+    if (array_picture.numOfOutput == 0) {
         atomic_fetch_add(&stat_no_output, 1);
         return 0;
     }
+
+    // If several pictures came back, only the newest is worth showing
+    unsigned int newest = array_picture.numOfOutput - 1;
+    if (newest >= (unsigned int) slot_count) {
+        newest = slot_count - 1;
+    }
+    if (newest > 0) {
+        atomic_fetch_add(&stat_skipped, newest);
+    }
+    SceAvcdecPicture picture = picture_storage[newest];
+    int slot = slots[newest];
+    uint8_t *out = picture_mem + slot * SLOT_STRIDE;
 
     // Which input this picture came from
     int64_t picture_arrival = arrival;
@@ -359,8 +410,9 @@ void vita_avcdec_close(void)
     es_buffer_size = 0;
 }
 
-void vita_avcdec_get_depth_stats(unsigned int *avg_x10, unsigned int *max, unsigned int *no_output)
+void vita_avcdec_get_depth_stats(unsigned int *avg_x10, unsigned int *max, unsigned int *no_output, unsigned int *skipped)
 {
+    *skipped = atomic_exchange(&stat_skipped, 0);
     unsigned int count = atomic_exchange(&stat_depth_count, 0);
     unsigned int sum = atomic_exchange(&stat_depth_sum, 0);
     *avg_x10 = count ? sum * 10 / count : 0;

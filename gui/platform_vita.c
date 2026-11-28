@@ -180,11 +180,11 @@ static void *watchdog_main(void *arg)
             log_line("", buf);
         }
 
-        unsigned int depth_avg_x10, depth_max, no_output;
-        vita_avcdec_get_depth_stats(&depth_avg_x10, &depth_max, &no_output);
+        unsigned int depth_avg_x10, depth_max, no_output, skipped;
+        vita_avcdec_get_depth_stats(&depth_avg_x10, &depth_max, &no_output, &skipped);
         if (new_decoded) {
-            snprintf(buf, sizeof(buf), "decoder holds back avg %u.%u frames (max %u), %u decode calls returned no picture",
-                     depth_avg_x10 / 10, depth_avg_x10 % 10, depth_max, no_output);
+            snprintf(buf, sizeof(buf), "decoder holds back avg %u.%u frames (max %u), %u decode calls returned no picture, %u older pictures skipped",
+                     depth_avg_x10 / 10, depth_avg_x10 % 10, depth_max, no_output, skipped);
             log_line("", buf);
         }
 

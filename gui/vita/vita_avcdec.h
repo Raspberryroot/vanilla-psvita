@@ -27,7 +27,12 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFram
 
 // How many frames the decoder holds back before returning a picture (since
 // the last call), and how many decode calls returned no picture at all
-void vita_avcdec_get_depth_stats(unsigned int *avg_x10, unsigned int *max, unsigned int *no_output);
+void vita_avcdec_get_depth_stats(unsigned int *avg_x10, unsigned int *max, unsigned int *no_output, unsigned int *skipped);
+
+// The decoder is set up with as few reference frames as possible. If it
+// keeps failing, call this to reopen it with the next larger setting.
+// Returns 0 on success, -1 if there's nothing larger to try.
+int vita_avcdec_escalate(void);
 
 // Releases all decoder resources. Safe to call if open failed or was never
 // called.
