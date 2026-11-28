@@ -23,8 +23,10 @@ static const unsigned int REF_FRAME_OPTIONS[] = {1, 2, 4};
 #define REF_FRAME_OPTION_COUNT (sizeof(REF_FRAME_OPTIONS) / sizeof(REF_FRAME_OPTIONS[0]))
 static unsigned int ref_option = 0;
 
-// Most pictures we let the decoder return per call (to catch up on backlog)
-#define MAX_PICTURES_PER_CALL 2
+// Most pictures we let the decoder return per call. Must be 1: the Vita's
+// decoder rejects anything else with SCE_AVCDEC_ERROR_INVALID_PARAM (seen
+// on real hardware).
+#define MAX_PICTURES_PER_CALL 1
 
 // Input buffers get a little zero padding after the bitstream
 #define ES_PADDING       64
