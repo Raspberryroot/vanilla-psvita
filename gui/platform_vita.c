@@ -36,6 +36,11 @@ unsigned int _pthread_stack_default_user = 1 * 1024 * 1024;
 
 #define MAX_REAR_FINGERS 8
 
+// Only the top part of the rear touchpad (where the index fingers rest near
+// the shoulder buttons) acts as ZL/ZR, so holding the Vita doesn't press
+// them by accident. 0 = top edge, 1 = bottom edge.
+#define REAR_ACTIVE_HEIGHT 0.4f
+
 static FILE *log_file = NULL;
 static SDL_mutex *log_mutex = NULL;
 
@@ -586,7 +591,7 @@ static void tap_button(vui_context_t *vui, int vanilla_btn)
 static int combo_target(int sdl_button)
 {
     switch (sdl_button) {
-    case SDL_CONTROLLER_BUTTON_Y:             return VANILLA_BTN_HOME; // Triangle
+    case SDL_CONTROLLER_BUTTON_START:         return VANILLA_BTN_HOME;
     case SDL_CONTROLLER_BUTTON_X:             return VANILLA_BTN_TV;   // Square
     case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:  return VANILLA_BTN_L3;
     case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return VANILLA_BTN_R3;
@@ -631,7 +636,7 @@ static int handle_controller_button(vui_context_t *vui, const SDL_ControllerButt
     }
 
     if (pressed && combo.select_held) {
-        if (button == SDL_CONTROLLER_BUTTON_START) {
+        if (button == SDL_CONTROLLER_BUTTON_Y) { // Triangle
             combo.combo_used = 1;
             combo.consumed_buttons |= mask;
             combo.consumed_mapping[button] = -1;
@@ -679,15 +684,16 @@ static int handle_rear_touch(vui_context_t *vui, const SDL_TouchFingerEvent *ev)
 
     if (ev->type == SDL_FINGERUP) {
         if (slot >= 0) {
-            update_rear_button(vui, rear_fingers[slot].button, -1);
+            if (rear_fingers[slot].button >= 0) update_rear_button(vui, rear_fingers[slot].button, -1);
             rear_fingers[slot].active = 0;
         }
         return 1;
     }
 
-    // Left half of the rear touchpad is ZL, right half is ZR (as seen from
-    // the front, which is how SDL reports it)
-    int zone = (ev->x < 0.5f) ? 0 : 1;
+    // Left half of the rear touchpad's top area is ZL, right half is ZR (as
+    // seen from the front, which is how SDL reports it); the rest does
+    // nothing (-1)
+    int zone = (ev->y >= REAR_ACTIVE_HEIGHT) ? -1 : (ev->x < 0.5f) ? 0 : 1;
 
     if (slot < 0) {
         for (int i = 0; i < MAX_REAR_FINGERS; i++) {
@@ -702,12 +708,12 @@ static int handle_rear_touch(vui_context_t *vui, const SDL_TouchFingerEvent *ev)
         rear_fingers[slot].active = 1;
         rear_fingers[slot].id = ev->fingerId;
         rear_fingers[slot].button = zone;
-        update_rear_button(vui, zone, 1);
+        if (zone >= 0) update_rear_button(vui, zone, 1);
     } else if (rear_fingers[slot].button != zone) {
-        // Finger slid across the middle
-        update_rear_button(vui, rear_fingers[slot].button, -1);
+        // Finger slid across the middle, or into/out of the active area
+        if (rear_fingers[slot].button >= 0) update_rear_button(vui, rear_fingers[slot].button, -1);
         rear_fingers[slot].button = zone;
-        update_rear_button(vui, zone, 1);
+        if (zone >= 0) update_rear_button(vui, zone, 1);
     }
 
     return 1;
