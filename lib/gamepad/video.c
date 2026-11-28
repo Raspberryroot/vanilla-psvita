@@ -155,6 +155,9 @@ static uint8_t *write_slice_nal(int is_idr, int frame_decode_num, uint8_t *out)
     return out;
 }
 
+// Set by the reorder stage when it gave up waiting for missing packets
+static int video_gap_detected = 0;
+
 void handle_video_packet(gamepad_context_t *ctx, VideoPacket *vp)
 {
     //
@@ -190,6 +193,15 @@ void handle_video_packet(gamepad_context_t *ctx, VideoPacket *vp)
     static int video_complete_frame = 0;
 
 	static uint8_t frame_decode_num = 0;
+
+    if (video_gap_detected) {
+        // Packets were lost. They may have been an entire frame (begin and
+        // end included), which nothing below would notice, so make sure the
+        // next frame asks for an IDR instead of being decoded on top of a
+        // frame the decoder never saw.
+        video_gap_detected = 0;
+        video_complete_frame = 0;
+    }
 
     if (vp->frame_begin) {
         video_packet_seq = vp->seq_id;
@@ -380,6 +392,109 @@ void handle_video_packet(gamepad_context_t *ctx, VideoPacket *vp)
     }
 }
 
+// --- Reordering ---
+//
+// UDP packets can arrive out of order, e.g. when relayed through a PC
+// running vanilla-pipe and then over Wi-Fi (users have seen most packets
+// arrive out of order on such a path). Frame assembly below assumes packets
+// arrive in order and would drop or mis-assemble frames otherwise, so put
+// them back in sequence-number order first, waiting briefly for stragglers.
+
+// Packets further ahead than this are treated as stale (already given up on)
+#define REORDER_WINDOW       (VIDEO_PACKET_QUEUE_MAX / 2)
+// Give up waiting for a missing packet once this many later ones are held...
+#define REORDER_MAX_HELD     256
+// ...or once the oldest held packet has waited this long
+#define REORDER_MAX_WAIT_MS  40
+
+static VideoPacket *reorder_slots[VIDEO_PACKET_QUEUE_MAX];
+static size_t reorder_arrival[VIDEO_PACKET_QUEUE_MAX];
+static int reorder_expected = -1;
+static int reorder_held = 0;
+
+static void reorder_reset()
+{
+    memset(reorder_slots, 0, sizeof(reorder_slots));
+    reorder_expected = -1;
+    reorder_held = 0;
+}
+
+static int peek_video_seq(const VideoPacket *vp)
+{
+    // Decode the sequence number from a copy, handle_video_packet decodes the
+    // header in place later
+    VideoPacket hdr;
+    memcpy(&hdr, vp, 4);
+    uint8_t *b = (uint8_t *) &hdr;
+    for (size_t i = 0; i < 4; i++) {
+        b[i] = reverse_bits(b[i], 8);
+    }
+    return reverse_bits(hdr.seq_id, 10);
+}
+
+static void reorder_video_packet(gamepad_context_t *ctx, VideoPacket *vp)
+{
+    const int mask = VIDEO_PACKET_QUEUE_MAX - 1;
+    int seq = peek_video_seq(vp);
+    size_t now = get_millis();
+
+    if (reorder_expected < 0) {
+        reorder_expected = seq;
+    }
+
+    int distance = (seq - reorder_expected) & mask;
+    if (distance >= REORDER_WINDOW) {
+        // Older than what we've already passed on: arrived too late
+        return;
+    }
+    if (reorder_slots[seq]) {
+        // Duplicate
+        return;
+    }
+
+    reorder_slots[seq] = vp;
+    reorder_arrival[seq] = now;
+    reorder_held++;
+
+    while (reorder_held > 0) {
+        VideoPacket *next = reorder_slots[reorder_expected];
+        if (next) {
+            // Next packet in sequence is here, pass it on
+            reorder_slots[reorder_expected] = NULL;
+            reorder_held--;
+            reorder_expected = (reorder_expected + 1) & mask;
+            handle_video_packet(ctx, next);
+            continue;
+        }
+
+        // Missing a packet. Find the next one we do have and how long the
+        // oldest held packet has been waiting.
+        int next_available = -1;
+        size_t oldest = now;
+        for (int i = 1; i < REORDER_WINDOW; i++) {
+            int s = (reorder_expected + i) & mask;
+            if (reorder_slots[s]) {
+                if (next_available < 0) {
+                    next_available = s;
+                }
+                if (reorder_arrival[s] < oldest) {
+                    oldest = reorder_arrival[s];
+                }
+            }
+        }
+
+        if (next_available >= 0
+            && (reorder_held >= REORDER_MAX_HELD || now - oldest >= REORDER_MAX_WAIT_MS)) {
+            // Waited long enough, the missing packets are lost
+            reorder_expected = next_available;
+            video_gap_detected = 1;
+            continue;
+        }
+
+        break;
+    }
+}
+
 void *consume_video_packets(void *data)
 {
     gamepad_context_t *ctx = (gamepad_context_t *) data;
@@ -393,7 +508,7 @@ void *consume_video_packets(void *data)
             VideoPacket *vp = &video_packet_queue[video_packet_min % VIDEO_PACKET_QUEUE_MAX];
 
             pthread_mutex_unlock(&video_packet_mutex);
-            handle_video_packet(ctx, vp);
+            reorder_video_packet(ctx, vp);
             pthread_mutex_lock(&video_packet_mutex);
 
             video_packet_min++;
@@ -578,6 +693,8 @@ void *listen_video(void *x)
     ssize_t size;
 
     boost_thread_priority();
+
+    reorder_reset();
 
     pthread_mutex_init(&video_packet_mutex, NULL);
     pthread_cond_init(&video_packet_cond, NULL);
