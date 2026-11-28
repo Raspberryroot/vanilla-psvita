@@ -61,6 +61,20 @@ void request_idr()
 
 void send_idr_request_to_console(int socket_msg)
 {
+    // Rate limit requests. After a lost packet, every frame until the IDR
+    // arrives would otherwise send another request, and on a lossy link
+    // flooding the console with them only makes things worse (each IDR is a
+    // large frame that's likely to lose a packet itself).
+    static size_t last_request = 0;
+    static int have_last_request = 0;
+    const size_t IDR_REQUEST_INTERVAL_MS = 100;
+    size_t now = get_millis();
+    if (have_last_request && now - last_request < IDR_REQUEST_INTERVAL_MS) {
+        return;
+    }
+    last_request = now;
+    have_last_request = 1;
+
     // Make an IDR request to the Wii U?
     unsigned char idr_request[] = {1, 0, 0, 0}; // Undocumented
     vanilla_log("SENDING IDR");
@@ -206,8 +220,18 @@ void handle_video_packet(gamepad_context_t *ctx, VideoPacket *vp)
     // vanilla_log("set seq_id %i = %p", vp->seq_id, vp);
     video_segments[vp->seq_id] = vp;
 
-	if (vp->frame_end)
+	if (vp->frame_end) {
+        if (video_packet_seq_end != -1 || video_packet_seq == -1) {
+            // Either we never saw this frame's first packet, or the previous
+            // frame never completed and this end belongs to a newer frame
+            // whose first packet was lost. Either way this frame can't be
+            // assembled (and must not be stitched together from two frames),
+            // so make sure the next frame asks for an IDR.
+            video_packet_seq = -1;
+            video_complete_frame = 0;
+        }
         video_packet_seq_end = vp->seq_id;
+    }
 
     if (video_packet_seq != -1 && video_packet_seq_end != -1) {
         int complete_frame = 1;
@@ -344,6 +368,11 @@ void handle_video_packet(gamepad_context_t *ctx, VideoPacket *vp)
 			// vanilla_log_no_newline("\n");
 
 			release_event(ctx->event_loop);
+
+            // Done with this frame. Don't let later stray packets (e.g.
+            // reordered ones) trigger it being emitted a second time.
+            video_packet_seq = -1;
+            video_packet_seq_end = -1;
         } else {
             // We didn't receive the complete frame so we'll skip it here
         }
@@ -353,6 +382,8 @@ void handle_video_packet(gamepad_context_t *ctx, VideoPacket *vp)
 void *consume_video_packets(void *data)
 {
     gamepad_context_t *ctx = (gamepad_context_t *) data;
+
+    boost_thread_priority();
 
     pthread_mutex_lock(&video_packet_mutex);
 
@@ -394,6 +425,8 @@ void *listen_video(void *x)
     // Receive video
     gamepad_context_t *info = (gamepad_context_t *) x;
     ssize_t size;
+
+    boost_thread_priority();
 
     pthread_mutex_init(&video_packet_mutex, NULL);
     pthread_cond_init(&video_packet_cond, NULL);

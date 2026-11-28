@@ -9,6 +9,20 @@
 
 #include "vanilla.h"
 
+#ifdef __vita__
+#include <psp2/kernel/threadmgr.h>
+#endif
+
+void boost_thread_priority()
+{
+#ifdef __vita__
+    // 64 is the highest priority available to user threads. These threads
+    // spend nearly all their time blocked in recv(), but when packets arrive
+    // they need to drain the socket before its buffer overflows.
+    sceKernelChangeThreadPriority(sceKernelGetThreadId(), 64);
+#endif
+}
+
 // TODO: Static variables are undesirable
 int interrupted = 0;
 

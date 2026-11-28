@@ -134,6 +134,13 @@ static void *watchdog_main(void *arg)
                  underruns - last_underruns, skips - last_skips,
                  current_stage);
         log_line("", buf);
+
+        unsigned int busy_ms = vita_avcdec_busy_ms();
+        if (busy_ms > 500) {
+            snprintf(buf, sizeof(buf), "WARNING: hardware decoder call has not returned for %u ms", busy_ms);
+            log_line("", buf);
+        }
+
         if (log_mutex) SDL_LockMutex(log_mutex);
         if (log_file) fflush(log_file);
         if (log_mutex) SDL_UnlockMutex(log_mutex);
@@ -441,7 +448,7 @@ static void update_motion(vui_context_t *vui)
     vanilla_set_button(VANILLA_SENSOR_ACCEL_Y, pack_float(state.acceleration.z * GRAVITY));
     vanilla_set_button(VANILLA_SENSOR_ACCEL_Z, pack_float(-state.acceleration.y * GRAVITY));
     vanilla_set_button(VANILLA_SENSOR_GYRO_PITCH, pack_float(state.angularVelocity.x));
-    vanilla_set_button(VANILLA_SENSOR_GYRO_YAW, pack_float(state.angularVelocity.z));
+    vanilla_set_button(VANILLA_SENSOR_GYRO_YAW, pack_float(-state.angularVelocity.z));
     vanilla_set_button(VANILLA_SENSOR_GYRO_ROLL, pack_float(-state.angularVelocity.y));
 }
 

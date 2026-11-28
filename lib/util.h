@@ -45,4 +45,8 @@ uint16_t crc16(const void* data, size_t len);
 
 void print_hex(const void *data, size_t len);
 
+// Raises the calling thread's priority on platforms where network threads
+// need it to keep up (currently the PS Vita). No-op elsewhere.
+void boost_thread_priority();
+
 #endif // VANILLA_UTIL_H

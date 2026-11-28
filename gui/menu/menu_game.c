@@ -1005,13 +1005,41 @@ static int vpi_decode_submit_packet(vpi_decode_state_t *s, AVPacket *pkt,
 }
 
 #ifdef __vita__
+static int vpi_is_idr_access_unit(const uint8_t *data, size_t size)
+{
+    // libvanilla prefixes IDR frames with SPS/PPS, so an IDR access unit
+    // starts with a start code followed by an SPS NAL unit (type 7)
+    return size > 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1
+        && (data[4] & 0x1F) == 7;
+}
+
 static void vpi_decode_loop_vita(vpi_decode_state_t *s)
 {
+    // The Vita's hardware decoder doesn't cope well with being fed frames
+    // whose references are missing (it returns errors and, judging by user
+    // logs, can eventually stop returning entirely). So after anything goes
+    // wrong, feed it nothing until a clean IDR frame arrives.
+    int need_idr = 1;
+    unsigned int error_count = 0;
+
     while (s->thread_running) {
         // sceAvcdecDecode is synchronous, so we can always wait for packets
         AVPacket *pkt = vpi_decode_get_next_packet(s, 1);
         if (!pkt) {
             continue;
+        }
+
+        if (atomic_exchange(&s->vita_need_idr, 0)) {
+            need_idr = 1;
+        }
+
+        if (need_idr) {
+            if (!vpi_is_idr_access_unit(pkt->data, pkt->size)) {
+                av_packet_free(&pkt);
+                vanilla_request_idr();
+                continue;
+            }
+            need_idr = 0;
         }
 
         int ret = vita_avcdec_decode(pkt->data, pkt->size, s->frame);
@@ -1021,11 +1049,12 @@ static void vpi_decode_loop_vita(vpi_decode_state_t *s)
             vpi_publish_decoded_frame(s);
         } else if (ret < 0) {
             // Rate-limited: writing the log to the memory card is slow
-            static unsigned int error_count = 0;
             if (error_count < 10 || error_count % 300 == 0) {
-                vpilog("sceAvcdecDecode failed: 0x%08X (%u errors so far)\n", ret, error_count + 1);
+                vpilog("sceAvcdecDecode failed: 0x%08X (%u errors so far), resetting decoder\n", ret, error_count + 1);
             }
             error_count++;
+            vita_avcdec_reset();
+            need_idr = 1;
             vanilla_request_idr();
         }
     }
@@ -1106,6 +1135,19 @@ static int vpi_decode_enqueue(vpi_decode_state_t *s,
 
     // Acquire lock
     pthread_mutex_lock(&s->mutex);
+
+#ifdef __vita__
+    // Never block here: this thread also delivers audio, so if the decoder
+    // falls behind, drop video (and resync on the next IDR) rather than
+    // stalling audio along with it
+    if (s->packet_queue_count == VPI_DECODE_QUEUE_CAPACITY) {
+        pthread_mutex_unlock(&s->mutex);
+        av_packet_free(&pkt);
+        atomic_store(&s->vita_need_idr, 1);
+        vanilla_request_idr();
+        return 0;
+    }
+#endif
 
     // If decoder thread is at max capacity, wait until it's processed a few more
     while (s->thread_running && s->packet_queue_count == VPI_DECODE_QUEUE_CAPACITY) {

@@ -28,6 +28,7 @@ typedef struct {
     int cond_init;
     _Atomic int thread_running;
     int vita_hw; // Using the PS Vita's hardware decoder instead of FFmpeg
+    _Atomic int vita_need_idr; // Video was dropped, wait for an IDR frame
 } vpi_decode_state_t;
 
 extern AVFrame *vpi_present_frame;

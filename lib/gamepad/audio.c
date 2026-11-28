@@ -196,6 +196,8 @@ void *listen_audio(void *x)
     unsigned char data[2048];
     ssize_t size;
 
+    boost_thread_priority();
+
     queued_audio_start = 0;
     queued_audio_end = 0;
 

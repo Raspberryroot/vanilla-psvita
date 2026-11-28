@@ -40,6 +40,10 @@ static uint8_t *es_buffer = NULL;
 static size_t es_buffer_size = 0;
 static int library_initialized = 0;
 static int decoder_created = 0;
+static SceAvcdecQueryDecoderInfo decoder_query;
+
+// When the current sceAvcdecDecode call started (0 = not decoding)
+static _Atomic unsigned long long decode_started_us = 0;
 
 // Bit N set = slot N is referenced by an AVFrame somewhere in Vanilla
 static _Atomic unsigned int busy_slots = 0;
@@ -116,6 +120,7 @@ int vita_avcdec_open(void)
         goto fail;
     }
     decoder_created = 1;
+    decoder_query = query;
 
     // Output memory may still be around from the previous session (see
     // vita_avcdec_close), in which case it's reused as-is
@@ -211,7 +216,9 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, AVFrame *frame)
     array_picture.pPicture = &pictures;
 
     SceUInt64 start = sceKernelGetProcessTimeWide();
+    atomic_store(&decode_started_us, start);
     int ret = sceAvcdecDecode(&decoder, &au, &array_picture);
+    atomic_store(&decode_started_us, 0);
     atomic_fetch_add(&stat_decode_us, sceKernelGetProcessTimeWide() - start);
 
     if (ret < 0) {
@@ -249,6 +256,35 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, AVFrame *frame)
     atomic_fetch_add(&stat_decoded, 1);
 
     return 1;
+}
+
+int vita_avcdec_reset(void)
+{
+    if (!decoder_created) {
+        return SCE_AVCDEC_ERROR_NOT_INITIALIZE;
+    }
+
+    // Throw away all decoder state (reference frames etc.) by recreating it
+    // in the same memory
+    sceAvcdecDeleteDecoder(&decoder);
+    decoder_created = 0;
+
+    int ret = sceAvcdecCreateDecoder(SCE_VIDEODEC_TYPE_HW_AVCDEC, &decoder, &decoder_query);
+    if (ret < 0) {
+        vpilog("Failed to recreate decoder: 0x%08X\n", ret);
+        return ret;
+    }
+    decoder_created = 1;
+    return 0;
+}
+
+unsigned int vita_avcdec_busy_ms(void)
+{
+    unsigned long long started = atomic_load(&decode_started_us);
+    if (!started) {
+        return 0;
+    }
+    return (unsigned int) ((sceKernelGetProcessTimeWide() - started) / 1000);
 }
 
 void vita_avcdec_close(void)

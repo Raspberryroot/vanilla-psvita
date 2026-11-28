@@ -27,6 +27,13 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, AVFrame *frame);
 // called.
 void vita_avcdec_close(void);
 
+// Discards all decoder state (e.g. after a decode error). The next access
+// unit fed to the decoder must be an IDR frame.
+int vita_avcdec_reset(void);
+
+// How long the current decode call has been running, 0 if not decoding
+unsigned int vita_avcdec_busy_ms(void);
+
 // Cumulative statistics for diagnostics
 void vita_avcdec_get_stats(unsigned int *decoded, unsigned int *dropped, unsigned int *errors, unsigned long long *decode_us);
 
