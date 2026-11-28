@@ -6,9 +6,6 @@
 
 #include "ui/ui_util.h"
 
-#ifdef __vita__
-#include "platform_vita.h"
-#endif
 
 static char pref_path[4096] = {0};
 
@@ -33,13 +30,7 @@ void vpi_get_data_filename(char *out, size_t out_size, const char *filename, con
 
 void vpilog_va(const char *fmt, va_list va)
 {
-#ifdef __vita__
-    // Homebrew has no console, so also log to a file the user can retrieve
-    va_list copy;
-    va_copy(copy, va);
-    vpi_vita_log_va(fmt, copy);
-    va_end(copy);
-#endif
+    // On the Vita, SDL's log output is redirected to a file (see platform_vita.c)
     SDL_LogMessageV(SDL_LOG_CATEGORY_APPLICATION, SDL_LOG_PRIORITY_INFO, fmt, va);
 }
 

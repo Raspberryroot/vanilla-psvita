@@ -23,9 +23,7 @@
 #include <windows.h>
 #endif
 
-#ifdef __vita__
 #include "platform_vita.h"
-#endif
 
 #define SCREEN_WIDTH    854
 #define SCREEN_HEIGHT   480
@@ -98,6 +96,7 @@ int main(int argc, char **argv)
 #endif // _WIN32
 
     // Load config
+    VITA_STAGE("loading config");
     vpi_config_init();
     if (autoconnect >= vpi_config.connected_console_count) {
         vpilog("Console %li does not exist for auto-connection\n", autoconnect);
@@ -118,6 +117,7 @@ int main(int argc, char **argv)
     }
 
     // Initialize UI system
+    VITA_STAGE("initializing UI");
     vui_context_t *vui = vui_alloc(SCREEN_WIDTH, SCREEN_HEIGHT);
 
     // Initialize SDL2
@@ -135,7 +135,10 @@ int main(int argc, char **argv)
     vui_brightness_set(vui, vpi_config.screen_brightness);
 #endif
 
+    VITA_STAGE("initializing menus");
     vpi_menu_init(vui);
+
+    VITA_STAGE("entering main loop");
 
     while (vui_update_sdl(vui)) {
         vpi_update_pipe();

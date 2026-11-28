@@ -1,5 +1,6 @@
 #include "platform_vita.h"
 
+#include <pthread.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/motion.h>
@@ -33,6 +34,11 @@ unsigned int _pthread_stack_default_user = 1 * 1024 * 1024;
 static FILE *log_file = NULL;
 static SDL_mutex *log_mutex = NULL;
 
+static const char *volatile current_stage = "startup";
+static volatile Uint32 frames_presented = 0;
+static volatile int watchdog_running = 0;
+static pthread_t watchdog_thread;
+
 static int motion_started = 0;
 static Uint32 last_power_tick = 0;
 
@@ -60,6 +66,61 @@ static struct {
 
 static int rear_button_count[2] = {0, 0}; // ZL, ZR
 
+static void log_line(const char *prefix, const char *msg)
+{
+    if (!log_file) {
+        return;
+    }
+
+    if (log_mutex) SDL_LockMutex(log_mutex);
+    unsigned long long ms = sceKernelGetProcessTimeWide() / 1000;
+    fprintf(log_file, "[%6llu.%03llu] %s%s", ms / 1000, ms % 1000, prefix, msg);
+    size_t len = strlen(msg);
+    if (len == 0 || msg[len - 1] != '\n') {
+        fputc('\n', log_file);
+    }
+    fflush(log_file);
+    if (log_mutex) SDL_UnlockMutex(log_mutex);
+}
+
+// Captures SDL's own log output too (e.g. renderer errors), not just Vanilla's
+static void sdl_log_output(void *userdata, int category, SDL_LogPriority priority, const char *message)
+{
+    static const char *prefixes[] = {"", "VERBOSE ", "DEBUG ", "", "WARN ", "ERROR ", "CRITICAL "};
+    const char *prefix = (priority >= 0 && priority < (int) SDL_arraysize(prefixes)) ? prefixes[priority] : "";
+    log_line(category == SDL_LOG_CATEGORY_APPLICATION ? prefix : "SDL ", message);
+}
+
+static void *watchdog_main(void *arg)
+{
+    Uint32 last_frames = 0;
+    while (watchdog_running) {
+        sceKernelDelayThread(2 * 1000 * 1000);
+        if (!watchdog_running) break;
+
+        Uint32 frames = frames_presented;
+        char buf[256];
+        snprintf(buf, sizeof(buf), "heartbeat: %lu frames presented (+%lu), current stage: %s",
+                 (unsigned long) frames, (unsigned long) (frames - last_frames), current_stage);
+        log_line("", buf);
+        last_frames = frames;
+    }
+    return NULL;
+}
+
+void vpi_vita_stage(const char *stage, int log)
+{
+    current_stage = stage;
+    if (log) {
+        log_line("stage: ", stage);
+    }
+}
+
+void vpi_vita_frame_presented(void)
+{
+    frames_presented++;
+}
+
 void vpi_vita_init(void)
 {
     // Run at the Vita's highest standard clock speeds. Decoding is done in
@@ -73,6 +134,15 @@ void vpi_vita_init(void)
 
     log_mutex = SDL_CreateMutex();
     log_file = fopen(VITA_LOG_FILE, "w");
+
+    SDL_LogSetOutputFunction(sdl_log_output, NULL);
+    SDL_LogSetAllPriority(SDL_LOG_PRIORITY_INFO);
+    log_line("", "Vanilla for PS Vita starting");
+
+    watchdog_running = 1;
+    if (pthread_create(&watchdog_thread, NULL, watchdog_main, NULL) != 0) {
+        watchdog_running = 0;
+    }
 
     if (sceMotionStartSampling() >= 0) {
         motion_started = 1;
@@ -91,6 +161,12 @@ void vpi_vita_init(void)
 
 void vpi_vita_quit(void)
 {
+    log_line("", "Vanilla exiting");
+    if (watchdog_running) {
+        watchdog_running = 0;
+        pthread_join(watchdog_thread, NULL);
+    }
+
     if (motion_started) {
         sceMotionStopSampling();
         motion_started = 0;
@@ -109,18 +185,9 @@ void vpi_vita_quit(void)
 
 void vpi_vita_log_va(const char *fmt, va_list va)
 {
-    if (!log_file) {
-        return;
-    }
-
-    if (log_mutex) SDL_LockMutex(log_mutex);
-    vfprintf(log_file, fmt, va);
-    size_t len = strlen(fmt);
-    if (len == 0 || fmt[len - 1] != '\n') {
-        fputc('\n', log_file);
-    }
-    fflush(log_file);
-    if (log_mutex) SDL_UnlockMutex(log_mutex);
+    char buf[1024];
+    vsnprintf(buf, sizeof(buf), fmt, va);
+    log_line("", buf);
 }
 
 static int in_game(vui_context_t *vui)

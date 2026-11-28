@@ -65,9 +65,7 @@
 #include "platform_nx_imu.h"
 #endif
 
-#ifdef __vita__
 #include "platform_vita.h"
-#endif
 
 #if defined(ANDROID) || defined(__ANDROID__)
 // TODO
@@ -905,6 +903,7 @@ int vui_init_sdl(vui_context_t *ctx, int fullscreen)
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
 
     // Initialize SDL
+    VITA_STAGE("SDL_Init");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) < 0) {
         vpilog("Failed to initialize SDL: %s\n", SDL_GetError());
         return -1;
@@ -938,6 +937,7 @@ int vui_init_sdl(vui_context_t *ctx, int fullscreen)
     }
 #endif // VANILLA_HAS_EGL
 
+    VITA_STAGE("creating window and renderer");
     if (vui_init_window(ctx, sdl_ctx, window_flags) != 0) {
         // Re-attempt without EGL (X11/NVIDIA do not support this)
         vpilog("Trying again without forcing EGL...\n");
@@ -971,7 +971,20 @@ int vui_init_sdl(vui_context_t *ctx, int fullscreen)
     }
 #endif
 
+#ifdef __vita__
+    {
+        SDL_RendererInfo rinfo;
+        int ow = 0, oh = 0;
+        SDL_GetRendererInfo(sdl_ctx->renderer, &rinfo);
+        SDL_GetRendererOutputSize(sdl_ctx->renderer, &ow, &oh);
+        vpilog("Renderer: %s, flags 0x%x, output %ix%i, target textures %s\n",
+               rinfo.name, rinfo.flags, ow, oh,
+               (rinfo.flags & SDL_RENDERER_TARGETTEXTURE) ? "yes" : "NO");
+    }
+#endif
+
     // Open audio output device
+    VITA_STAGE("opening audio output");
     SDL_AudioSpec desired = {0}, obtained;
     desired.freq = 48000;
     desired.format = AUDIO_S16LSB;
@@ -1004,6 +1017,7 @@ int vui_init_sdl(vui_context_t *ctx, int fullscreen)
     // reconfigure the codec/I2S rate on capture open, which then breaks any
     // playback stream that was running at a different rate. We resample to
     // 16kHz in software in mic_callback before forwarding to the Wii U.
+    VITA_STAGE("opening microphone");
     SDL_AudioSpec mic_desired = {0};
     mic_desired.freq = 48000;
     mic_desired.format = AUDIO_S16LSB;
@@ -1042,6 +1056,7 @@ int vui_init_sdl(vui_context_t *ctx, int fullscreen)
 
     ctx->brightness_set_handler = vui_sdl_brightness_set_handler;
 
+    VITA_STAGE("loading fonts");
     if (TTF_Init()) {
         vpilog("Failed to TTF_Init\n");
         return -1;
@@ -1091,6 +1106,7 @@ int vui_init_sdl(vui_context_t *ctx, int fullscreen)
     memset(sdl_ctx->image_cache, 0, sizeof(sdl_ctx->image_cache));
     memset(sdl_ctx->textedit_cache, 0, sizeof(sdl_ctx->textedit_cache));
 
+    VITA_STAGE("finding controllers");
     sdl_ctx->controller = NULL;
     sdl_ctx->controller_gyros = NULL;
     find_valid_controller(sdl_ctx);
@@ -1559,7 +1575,12 @@ static SDL_Texture *vui_sdl_get_layer_texture(vui_context_t *ctx,
     );
 
     SDL_SetRenderDrawBlendMode(renderer, bm);
-    SDL_SetTextureBlendMode(sdl_ctx->layer_data[layer], bm);
+    if (SDL_SetTextureBlendMode(sdl_ctx->layer_data[layer], bm) != 0) {
+        // Some renderers (e.g. the PS Vita's) don't support custom blend
+        // modes, fall back to regular alpha blending
+        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+        SDL_SetTextureBlendMode(sdl_ctx->layer_data[layer], SDL_BLENDMODE_BLEND);
+    }
     return sdl_ctx->layer_data[layer];
 }
 
@@ -2375,6 +2396,7 @@ static void vui_sdl_wait_for_next_tick(vui_sdl_context_t *sdl_ctx)
 // Rendering/main thread
 int vui_update_sdl(vui_context_t *vui)
 {
+    VITA_LOOP_STAGE("main loop: handling events");
     vui_sdl_event_thread(vui);
 
 #ifdef __vita__
@@ -2391,7 +2413,9 @@ int vui_update_sdl(vui_context_t *vui)
 
     SDL_Renderer *renderer = sdl_ctx->renderer;
 
+    VITA_LOOP_STAGE("main loop: updating UI");
     vui_update(vui);
+    VITA_LOOP_STAGE("main loop: drawing");
 
     SDL_Texture *main_tex = NULL;
 
@@ -2701,10 +2725,15 @@ int vui_update_sdl(vui_context_t *vui)
         SDL_RenderCopy(renderer, main_tex, NULL, dst_rect);
 
         // Flip surfaces
+        VITA_LOOP_STAGE("main loop: presenting");
         SDL_RenderPresent(renderer);
+#ifdef __vita__
+        vpi_vita_frame_presented();
+#endif
     }
 
     if (!vui->quit) {
+        VITA_LOOP_STAGE("main loop: waiting for next tick");
         vui_sdl_wait_for_next_tick(sdl_ctx);
     }
 

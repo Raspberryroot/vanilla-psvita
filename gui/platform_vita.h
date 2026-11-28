@@ -39,6 +39,19 @@ void vpi_vita_update(vui_context_t *vui);
 // Writes a line to ux0:data/Vanilla/vanilla.log (homebrew has no console)
 void vpi_vita_log_va(const char *fmt, va_list va);
 
+// Diagnostics: records what the app is currently doing. A watchdog thread
+// writes it to the log every few seconds, so a freeze shows where it's stuck.
+void vpi_vita_stage(const char *stage, int log);
+void vpi_vita_frame_presented(void);
+
+#define VITA_STAGE(s)       vpi_vita_stage((s), 1)
+#define VITA_LOOP_STAGE(s)  vpi_vita_stage((s), 0)
+
+#else
+
+#define VITA_STAGE(s)
+#define VITA_LOOP_STAGE(s)
+
 #endif // __vita__
 
 #endif // VANILLA_PI_PLATFORM_VITA_H
