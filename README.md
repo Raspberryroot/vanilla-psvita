@@ -1,130 +1,82 @@
-# Vanilla
+# Vanilla for PlayStation Vita
 
-> **This is an unofficial fork with a PlayStation Vita port of Vanilla.**
-> The Vita runs Vanilla as a client and connects "Via Server" to `vanilla-pipe` on another machine (e.g. a Steam Deck).
-> Setup, controls and build instructions: [`vita/README.md`](vita/README.md).
->
-> The Vita port was written by Claude (Anthropic's AI assistant). Raspberryroot tested it on real hardware and reported the problems; he did not write the code.
-> It works with the normal, unmodified Vanilla / `vanilla-pipe`. All credit for Vanilla itself goes to the [Vanilla developers](https://github.com/vanilla-wiiu/vanilla).
+Play Wii U games on your **PS Vita** (or PS TV) as if it were the Wii U GamePad.
 
-This is a **work-in-progress** software clone of the Wii U gamepad. No warranty is provided and everything should be considered **alpha** at best.
+This is an unofficial port of [Vanilla](https://github.com/vanilla-wiiu/vanilla), the open-source Wii U GamePad client, to the PlayStation Vita.
 
-<p align="center">
-    <img src="https://raw.githubusercontent.com/vanilla-wiiu/vanilla/master/images/screenshot3.png">
-    <br>
-    <a href="https://youtu.be/DSgFu4rDxgc">
-        Announcement Video
-    </a>
-</p>
+**[⬇ Download the latest release](https://github.com/Raspberryroot/vanilla-psvita/releases/latest)**
 
-## Usage/Installing
+## How it works
 
-Official builds are provided for all supported platforms on the [Releases](https://github.com/vanilla-wiiu/vanilla/releases) page. Most users are recommended to use these.
-
-### Distro-specific packages
-
-Vanilla is also available in the package managers of certain Linux distributions.
-
-#### Arch (AUR)
-
-An Arch User Repository (AUR) package called `vanilla-wiiu-git` is available for easy installation on Arch Linux and derivatives. For more information, see the AUR page: [https://aur.archlinux.org/packages/vanilla-wiiu-git](https://aur.archlinux.org/packages/vanilla-wiiu-git)
-
-## What devices are supported?
-
-- [Nintendo Switch](https://github.com/vanilla-wiiu/vanilla/wiki/Nintendo-Switch)
-- [Steam Deck](https://github.com/vanilla-wiiu/vanilla/wiki/Steam-Deck)
-- [Linux](https://github.com/vanilla-wiiu/vanilla/wiki/Linux-Setup-Guide) (check [Wi-Fi hardware compatibility](https://github.com/vanilla-wiiu/vanilla/wiki/Wireless-Compatibility))
-- [Android](https://github.com/vanilla-wiiu/vanilla/wiki/Android)
-- [Windows](https://github.com/vanilla-wiiu/vanilla/wiki/Windows-Setup-Guide) (currently frontend only)
-- [Raspberry Pi](https://github.com/vanilla-wiiu/vanilla/wiki/Single%E2%80%90Board-Computers) (requires [external Wi-Fi adapter](https://github.com/vanilla-wiiu/vanilla/wiki/Linux-Setup-Guide#raspberry-pi))
-- [Orange Pi](https://github.com/vanilla-wiiu/vanilla/wiki/Single%E2%80%90Board-Computers) (requires [external Wi-Fi adapter](https://github.com/vanilla-wiiu/vanilla/wiki/Linux-Setup-Guide#raspberry-pi))
-- macOS (currently frontend only)
-- [iOS](https://github.com/vanilla-wiiu/vanilla/wiki/iOS) (currently frontend only)
-
-## What Wi-Fi adapter should I use?
-
-At a minimum, you will need an adapter that supports 802.11n 5GHz. Newer standards (e.g. 802.11ac) are backwards compatible and should work as long as they can run at 5GHz.
-
-In practice, not all hardware/drivers appear to work at this time. Check the [Wireless Compatibility](https://github.com/vanilla-wiiu/vanilla/wiki/Wireless-Compatibility) page on the wiki to check if a card is confirmed working or not.
-
-## Keyboard Mapping
-
-### Special Functions
-
-Extra Vanilla functionality can be accessed through these keyboard shortcuts. On platforms like the [Steam Deck](https://github.com/vanilla-wiiu/vanilla/wiki/Steam-Deck), these can be mapped to the back grip buttons.
-
-| Function              | Key           |
-| --------------------- | ------------- |
-| Start/Stop Recording  | F5            |
-| Toggle Fullscreen     | F11           |
-| Take Screenshot       | F12           |
-| Disconnect            | Esc           |
-
-### Gameplay
-
-While a controller/gamepad is strongly recommended for the best experience, it is possible to use the keyboard as a fallback. This is the default keyboard mapping, but the keys are remappable in the settings:
-
-| Gamepad Button    | Key           |
-| ----------------- | ------------- |
-| A                 | Z             |
-| B                 | X             |
-| X                 | C             |
-| Y                 | V             |
-| Plus (+)          | Enter/Return  |
-| Minus (-)         | Left Ctrl     |
-| Home              | H             |
-| TV                | Y             |
-| Left Stick Up     | W             |
-| Left Stick Left   | S             |
-| Left Stick Down   | A             |
-| Left Stick Right  | D             |
-| Left Stick Click  | E             |
-| D-Pad Up          | Up Arrow      |
-| D-Pad Left        | Left Arrow    |
-| D-Pad Down        | Down Arrow    |
-| D-Pad Right       | Right Arrow   |
-| Right Stick Up    | Keypad 8      |
-| Right Stick Left  | Keypad 4      |
-| Right Stick Down  | Keypad 2      |
-| Right Stick Right | Keypad 6      |
-| Right Stick Click | Keypad 5      |
-| L                 | T             |
-| ZL                | G             |
-| R                 | U             |
-| ZR                | J             |
-
-## Compiling (Linux)
-Vanilla currently requires the following dependencies:
-
-- **Debian/Ubuntu**
-  ```sh
-  apt install build-essential cmake libsdl2-dev libsdl2-image-dev libsdl2-ttf-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libnl-genl-3-dev libnl-route-3-dev libxml2-dev libglib2.0-dev libpolkit-agent-1-dev
-  ```
-- **Fedora**
-  ```sh
-  dnf install libavcodec-free-devel libavutil-free-devel libavfilter-free-devel libnl3-devel SDL2-devel SDL2_image-devel SDL2_ttf-devel make automake gcc gcc-c++ kernel-devel cmake libxml2-devel glib2-devel polkit-devel
-  ```
-- **Arch**
-  ```sh
-  pacman -S base-devel make cmake ffmpeg libnl sdl2 sdl2_image sdl2_ttf libxml2 glib2 polkit
-  ```
-- **Alpine/postmarketOS**
-  ```sh
-  apk add build-base cmake sdl2-dev sdl2_image-dev sdl2_ttf-dev ffmpeg-dev libnl3-dev libxml2-dev glib-dev polkit-dev
-  ```
-
-The build process is otherwise normal for a CMake program:
+The Vita can't talk to the Wii U directly: its Wi-Fi is 2.4 GHz only, and the GamePad connection needs a special 5 GHz link. So a Linux machine (for example a Steam Deck) runs `vanilla-pipe`, which connects to the Wii U and forwards everything to the Vita over your normal network.
 
 ```
-git clone https://github.com/vanilla-wiiu/vanilla.git
-cd vanilla
-mkdir build && cd build
-cmake ..
-cmake --build . --parallel
+Wii U  ──5 GHz──▶  Linux machine running vanilla-pipe  ──LAN/Wi-Fi──▶  PS Vita
 ```
 
-Optionally, to install the program:
+The Vita works with the **normal, unmodified** `vanilla-pipe` from the [official Vanilla releases](https://github.com/vanilla-wiiu/vanilla/releases).
 
-```
-sudo cmake --install .
-```
+## Features
+
+- **Low latency**: video is decoded by the Vita's hardware H.264 decoder the same way the Vita's own PS4 Remote Play does it (asynchronous, low-delay mode). In testing (Mario Kart 8 time trials, Steam Deck on Ethernet as the server) the Vita showed the same time as the TV.
+- Front touch screen as the GamePad touch screen
+- Motion controls (gyroscope and accelerometer)
+- Microphone
+- Sound
+- Not supported: the GamePad camera (Vanilla doesn't support it on any platform)
+
+## What you need
+
+- A PS Vita or PS TV that can run homebrew (HENkaku/Ensō) with VitaShell
+- A Wii U
+- A Linux machine with a [compatible 5 GHz Wi-Fi adapter](https://github.com/vanilla-wiiu/vanilla/wiki/Wireless-Compatibility) to run `vanilla-pipe`, plus a second network connection to reach the Vita (Ethernet is best). A Steam Deck works well.
+
+## Setup
+
+1. Install `Vanilla.vpk` with VitaShell.
+2. On the Linux machine, start the pipe in UDP mode, as root:
+
+   ```
+   sudo vanilla-pipe -udp <5ghz-wireless-interface>
+   ```
+
+3. On the Vita, open Vanilla, go to the connection settings, choose **Via Server** and enter the Linux machine's IP address.
+4. Sync with the Wii U as usual (on the Wii U: *TV Remote / Gamepad settings → Pair*), then connect.
+
+## Controls
+
+The Vita is missing some GamePad buttons, so they're mapped like this:
+
+| GamePad         | Vita                                                           |
+|-----------------|----------------------------------------------------------------|
+| Touch screen    | Front touch screen                                             |
+| ZL / ZR         | Rear touchpad, left / right half (top 10 %, adjustable in Settings) |
+| − (minus)       | SELECT (tap)                                                   |
+| + (plus)        | START                                                          |
+| HOME            | SELECT + Triangle                                              |
+| TV              | SELECT + Square                                                |
+| L3 / R3         | SELECT + L / SELECT + R                                        |
+| Gyro / accel    | Vita motion sensors                                            |
+| Vanilla menu    | SELECT + START                                                 |
+
+On a PS TV with a DualShock, L2/R2/L3/R3 work directly.
+
+## Tips
+
+- Keep the Vita close to the router. Its 2.4 GHz Wi-Fi is the weakest link.
+- Connect the Linux machine to the router by cable if you can.
+- If the rear touchpad triggers ZL/ZR by accident, lower the active area in Settings (or turn it off).
+- Want to see the picture on the Linux machine too? [vanilla-watch](https://github.com/Raspberryroot/vanilla_watch) shows what the Vita gets in a window.
+
+## Building
+
+See [`vita/README.md`](vita/README.md). In short: install [VitaSDK](https://vitasdk.org), build the dependencies with `vita/build-deps.sh`, then build with CMake using the VitaSDK toolchain file. The result is `Vanilla.vpk`.
+
+## Credits
+
+- **Vanilla** is made by the [Vanilla developers](https://github.com/vanilla-wiiu/vanilla). All credit for the Wii U GamePad client goes to them.
+- **The Vita port** was written by Claude (Anthropic's AI assistant). Raspberryroot tested it on real hardware and reported the problems; he did not write the code.
+
+## License
+
+GNU General Public License v2, like Vanilla itself. See [LICENSE](LICENSE).
