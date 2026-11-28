@@ -101,6 +101,12 @@ static void log_line(const char *prefix, const char *msg)
     if (log_mutex) SDL_UnlockMutex(log_mutex);
 }
 
+#ifndef VANILLA_VITA_DEBUG_LOG
+static void sdl_log_discard(void *userdata, int category, SDL_LogPriority priority, const char *message)
+{
+}
+#endif
+
 // Captures SDL's own log output too (e.g. renderer errors), not just Vanilla's
 static void sdl_log_output(void *userdata, int category, SDL_LogPriority priority, const char *message)
 {
@@ -252,6 +258,10 @@ static void process_traces(int64_t now)
 
 int vpi_vita_trace_available(void)
 {
+#ifndef VANILLA_VITA_DEBUG_LOG
+    // The latency trace only feeds the log
+    return 0;
+#endif
     return &SDL_VITA_GXM_present_tag != NULL && &SDL_VITA_GXM_display_hook != NULL;
 }
 
@@ -480,6 +490,9 @@ void vpi_vita_init(void)
 
     sceIoMkdir(VITA_DATA_DIR, 0777);
 
+#ifdef VANILLA_VITA_DEBUG_LOG
+    // Diagnostic build: log to ux0:data/Vanilla/vanilla.log, with a watchdog
+    // writing statistics every 2 seconds and the per-frame latency trace
     log_mutex = SDL_CreateMutex();
     log_file = fopen(VITA_LOG_FILE, "w");
     if (log_file) {
@@ -500,6 +513,10 @@ void vpi_vita_init(void)
         vblank_running = 0;
     }
     log_line("", vpi_vita_trace_available() ? "Display timing trace available" : "Display timing trace unavailable (unpatched SDL)");
+#else
+    // Release build: no log file, no diagnostics threads
+    SDL_LogSetOutputFunction(sdl_log_discard, NULL);
+#endif
 
     if (sceMotionStartSampling() >= 0) {
         motion_started = 1;
@@ -546,6 +563,11 @@ void vpi_vita_quit(void)
 
 void vpi_vita_log_va(const char *fmt, va_list va)
 {
+#ifndef VANILLA_VITA_DEBUG_LOG
+    (void) fmt;
+    (void) va;
+    return;
+#endif
     char buf[1024];
     vsnprintf(buf, sizeof(buf), fmt, va);
     log_line("", buf);

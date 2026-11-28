@@ -456,6 +456,13 @@ if (VITA)
     add_executable(vanilla main.c)
     target_link_libraries(vanilla PRIVATE vanillagui)
 
+    # Diagnostic build: writes ux0:data/Vanilla/vanilla.log with statistics
+    # and a per-frame latency trace. Off for normal use.
+    option(VITA_DEBUG_LOG "Write a diagnostic log on the PS Vita" OFF)
+    if (VITA_DEBUG_LOG)
+        target_compile_definitions(vanillagui PRIVATE VANILLA_VITA_DEBUG_LOG)
+    endif()
+
     # Import stub for the decoder's low-delay mode, which VitaSDK's headers
     # place in the wrong library. Weak, so firmwares without it still run.
     set(_vita_lowdelay_yml "${CMAKE_CURRENT_SOURCE_DIR}/../vita/SceVideodecLowDelay.yml")

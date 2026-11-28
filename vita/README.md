@@ -55,8 +55,12 @@ On a PS TV with a DualShock, L2/R2/L3/R3 work directly.
 - Keep the Vita close to the router. Its 2.4 GHz Wi-Fi is the weakest link.
 - If video stutters, look for a Wi-Fi power-saving option in the Vita's
   Power Save settings and turn it off.
-- Logs are written to `ux0:data/Vanilla/vanilla.log`, which is useful when
-  reporting problems. The config file is in the same folder.
+- The config file is in `ux0:data/Vanilla`. Normal builds write no log; for
+  troubleshooting, build with `-DVITA_DEBUG_LOG=ON` to get
+  `ux0:data/Vanilla/vanilla.log` with statistics and a latency trace.
+- Video is decoded the way the Vita's own PS4 Remote Play does it
+  (asynchronous decoding, low-delay mode), so frames are shown as soon as
+  they're decoded.
 - Video is decoded by the Vita's hardware H.264 decoder. If it fails to
   start, Vanilla falls back to software decoding, which will be slow.
 
