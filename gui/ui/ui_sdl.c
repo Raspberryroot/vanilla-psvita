@@ -65,6 +65,10 @@
 #include "platform_nx_imu.h"
 #endif
 
+#ifdef __vita__
+#include "platform_vita.h"
+#endif
+
 #if defined(ANDROID) || defined(__ANDROID__)
 // TODO
 #elif defined(__linux__)
@@ -481,6 +485,9 @@ void vui_sdl_brightness_set_handler(vui_context_t *ctx, float brightness, void *
     if (vui_sdl_linux_set_brightness(brightness) == 0) {
         return;
     }
+#elif defined(__vita__)
+    // The system manages the Vita's screen brightness
+    return;
 #endif
 
     // Fallback
@@ -575,6 +582,12 @@ int vui_sdl_event_thread(void *data)
     // while (!vui->quit) {
         // while (SDL_WaitEventTimeout(&ev, 100)) {
         while (SDL_PollEvent(&ev)) {
+#ifdef __vita__
+            // Vita-specific controls (button combos, rear touchpad)
+            if (vpi_vita_handle_event(vui, &ev)) {
+                continue;
+            }
+#endif
             switch (ev.type) {
             case SDL_QUIT:
                 vanilla_stop();
@@ -1908,6 +1921,18 @@ int get_texture_from_cpu_frame(vui_sdl_context_t *sdl_ctx, AVFrame *f)
 	}
 #endif
 
+#ifdef __vita__
+	// Recreate the texture if the decoder changed (e.g. from NV12 hardware
+	// frames to software YUV420P frames)
+	if (sdl_ctx->game_tex) {
+		Uint32 tex_format;
+		if (SDL_QueryTexture(sdl_ctx->game_tex, &tex_format, NULL, NULL, NULL) != 0 || tex_format != SDL_PIXELFORMAT_IYUV) {
+			SDL_DestroyTexture(sdl_ctx->game_tex);
+			sdl_ctx->game_tex = NULL;
+		}
+	}
+#endif
+
 	if (!sdl_ctx->game_tex) {
 		sdl_ctx->game_tex = SDL_CreateTexture(
 			sdl_ctx->renderer,
@@ -1929,6 +1954,41 @@ int get_texture_from_cpu_frame(vui_sdl_context_t *sdl_ctx, AVFrame *f)
 						f->data[2], f->linesize[2]);
 	if (ret != 0) {
 		vpilog("Failed to update YUV texture for CPU frame: %s\n", SDL_GetError());
+		return 0;
+	}
+
+	return 1;
+}
+
+int get_texture_from_nv12_frame(vui_sdl_context_t *sdl_ctx, AVFrame *f)
+{
+	if (sdl_ctx->game_tex) {
+		Uint32 tex_format;
+		if (SDL_QueryTexture(sdl_ctx->game_tex, &tex_format, NULL, NULL, NULL) != 0 || tex_format != SDL_PIXELFORMAT_NV12) {
+			SDL_DestroyTexture(sdl_ctx->game_tex);
+			sdl_ctx->game_tex = NULL;
+		}
+	}
+
+	if (!sdl_ctx->game_tex) {
+		sdl_ctx->game_tex = SDL_CreateTexture(
+			sdl_ctx->renderer,
+			SDL_PIXELFORMAT_NV12,
+			SDL_TEXTUREACCESS_STREAMING,
+			f->width,
+			f->height
+		);
+		if (!sdl_ctx->game_tex) {
+			vpilog("Failed to create NV12 texture: %s\n", SDL_GetError());
+			return 0;
+		}
+	}
+
+	int ret = SDL_UpdateNVTexture(sdl_ctx->game_tex, NULL,
+						f->data[0], f->linesize[0],
+						f->data[1], f->linesize[1]);
+	if (ret != 0) {
+		vpilog("Failed to update NV12 texture: %s\n", SDL_GetError());
 		return 0;
 	}
 
@@ -2317,6 +2377,10 @@ int vui_update_sdl(vui_context_t *vui)
 {
     vui_sdl_event_thread(vui);
 
+#ifdef __vita__
+    vpi_vita_update(vui);
+#endif
+
     vui_sdl_context_t *sdl_ctx = (vui_sdl_context_t *) vui->platform_data;
 
     if (!sdl_ctx->update_tick_frequency) {
@@ -2462,6 +2526,9 @@ int vui_update_sdl(vui_context_t *vui)
 #endif
             case AV_PIX_FMT_YUV420P:
 				get_texture_from_cpu_frame(sdl_ctx, sdl_ctx->frame);
+                break;
+            case AV_PIX_FMT_NV12:
+				get_texture_from_nv12_frame(sdl_ctx, sdl_ctx->frame);
                 break;
 
             // AV_PIX_FMT_VIDEOTOOLBOX does not need to be handled here because

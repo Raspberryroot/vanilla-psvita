@@ -19,6 +19,14 @@
 #include <libkern/OSByteOrder.h>
 #define htobe32(x) OSSwapHostToBigInt32(x)
 #define le16toh(x) OSSwapLittleToHostInt16(x)
+#elif defined(__vita__)
+// The Vita's newlib has no <endian.h>, and the Vita is always little-endian
+#ifndef htobe32
+#define htobe32(x) __builtin_bswap32(x)
+#endif
+#ifndef le16toh
+#define le16toh(x) (x)
+#endif
 #endif // __APPLE__
 
 size_t read_line_from_fd(int fd, char *output, size_t max_output_size);

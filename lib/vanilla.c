@@ -100,7 +100,7 @@ int vanilla_start_internal(uint32_t server_address, vanilla_bssid_t bssid, vanil
         // Start other thread (which will set event loop to active)
         pthread_create(&other, NULL, start_event_loop, data);
 
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(__vita__)
         pthread_setname_np(other, "vanilla-gamepad");
 #endif
 

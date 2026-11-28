@@ -115,11 +115,18 @@ int create_socket(int *socket_out, in_port_t port, int pipe)
 
     set_socket_rcvtimeo(skt, 250000);
 
+#ifdef __vita__
+    // The Vita's default UDP receive buffer is small enough that bursts of
+    // video packets (e.g. IDR frames) get dropped
+    int rcvbuf = 512 * 1024;
+    setsockopt(skt, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+#endif
+
     // int buf_sz = 16777216;
     // setsockopt(skt, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
     // setsockopt(skt, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
 
-#if !defined(_WIN32) && !defined(__APPLE__) && !defined(ANDROID)
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(ANDROID) && !defined(__vita__)
     if (!pipe && SERVER_ADDRESS == VANILLA_ADDRESS_LOCAL) {
         // Bind to wireless device
         setsockopt(skt, SOL_SOCKET, SO_BINDTODEVICE, wireless_interface, strlen(wireless_interface));
@@ -392,7 +399,7 @@ void connect_as_gamepad_internal(thread_data_t *data)
         pthread_create(&input_thread, NULL, listen_input, &info);
         pthread_create(&cmd_thread, NULL, listen_command, &info);
 
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(__vita__)
 		// macOS has a different implementation that requires this to be called
 		// from the thread. Since thread name is only really important for
 		// profiling, and that mostly happens on Linux, we just don't bother.

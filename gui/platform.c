@@ -6,6 +6,10 @@
 
 #include "ui/ui_util.h"
 
+#ifdef __vita__
+#include "platform_vita.h"
+#endif
+
 static char pref_path[4096] = {0};
 
 void vpi_config_filename(char *out, size_t out_size)
@@ -29,6 +33,13 @@ void vpi_get_data_filename(char *out, size_t out_size, const char *filename, con
 
 void vpilog_va(const char *fmt, va_list va)
 {
+#ifdef __vita__
+    // Homebrew has no console, so also log to a file the user can retrieve
+    va_list copy;
+    va_copy(copy, va);
+    vpi_vita_log_va(fmt, copy);
+    va_end(copy);
+#endif
     SDL_LogMessageV(SDL_LOG_CATEGORY_APPLICATION, SDL_LOG_PRIORITY_INFO, fmt, va);
 }
 
@@ -44,6 +55,9 @@ void vpi_asset_filename(char *buf, size_t size, const char *type, const char *fi
 {
 #if defined(ANDROID)
     snprintf(buf, size, "%s/%s", type, filename);
+#elif defined(__vita__)
+    // Assets are packaged inside the VPK
+    snprintf(buf, size, "app0:/assets/%s/%s", type, filename);
 #elif defined(_WIN32) || defined(__APPLE__)
     char *base_path = SDL_GetBasePath();
     snprintf(buf, size, "%s/assets/%s/%s", base_path, type, filename);

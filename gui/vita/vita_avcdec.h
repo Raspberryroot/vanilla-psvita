@@ -1,0 +1,29 @@
+#ifndef VANILLA_VITA_AVCDEC_H
+#define VANILLA_VITA_AVCDEC_H
+
+#include <libavutil/frame.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/**
+ * PlayStation Vita hardware H.264 decoder (sceAvcdec).
+ *
+ * The Vita's codec engine decodes into physically contiguous memory, which we
+ * then copy into a regular NV12 AVFrame so the rest of Vanilla (rendering,
+ * screenshots) can treat it like any other CPU frame.
+ */
+
+// Initializes the decoder for the Wii U gamepad stream (854x480).
+// Returns 0 on success, or a negative SCE error code.
+int vita_avcdec_open(void);
+
+// Decodes one access unit (Annex B, as produced by libvanilla).
+// Returns 1 if a picture was written to `frame`, 0 if the decoder produced no
+// picture yet, or a negative SCE error code (caller should request an IDR).
+int vita_avcdec_decode(const uint8_t *data, size_t size, AVFrame *frame);
+
+// Releases all decoder resources. Safe to call if open failed or was never
+// called.
+void vita_avcdec_close(void);
+
+#endif // VANILLA_VITA_AVCDEC_H

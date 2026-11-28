@@ -34,6 +34,10 @@
 #include "ui/ui_sdl_android.h"
 #endif
 
+#ifdef __vita__
+#include "vita/vita_avcdec.h"
+#endif
+
 #ifdef VANILLA_V4L2REQUEST_AVAILABLE
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -367,6 +371,13 @@ void vpi_decode_exit(vpi_decode_state_t *s)
 
 	if (s->hw_device_ctx)
 		av_buffer_unref(&s->hw_device_ctx);
+
+#ifdef __vita__
+    if (s->vita_hw) {
+        vita_avcdec_close();
+        s->vita_hw = 0;
+    }
+#endif
 }
 
 int open_decoder(vpi_decode_state_t *s, hwdec_t *dec)
@@ -470,6 +481,21 @@ int vpi_decode_init(vpi_decode_state_t *s)
     int r = VANILLA_ERR_VIDEO_DECODER;
 
     if (!vpi_config.force_software_decode) {
+#ifdef __vita__
+        // The Vita's CPU is far too slow for software H.264 at 60 FPS, so
+        // the hardware decoder is strongly preferred
+        if (r != VANILLA_SUCCESS) {
+            vpi_decode_exit(s);
+            int vita_err = vita_avcdec_open();
+            if (vita_err == 0) {
+                s->vita_hw = 1;
+                r = VANILLA_SUCCESS;
+                vpilog("Decoding: Vita hardware (sceAvcdec)\n");
+            } else {
+                vpilog("Vita hardware decoder unavailable (0x%08X), falling back to software\n", vita_err);
+            }
+        }
+#endif
 #ifdef VANILLA_VIDEOTOOLBOX_AVAILABLE
         if (r != VANILLA_SUCCESS && vui_sdl_videotoolbox_available(s->vui)) {
             vpi_decode_exit(s);
@@ -702,7 +728,7 @@ int dump_frame_to_file(const AVFrame *frame, const char *filename)
 	}
 
 	AVFrame *swframe = 0;
-	if (frame->format != AV_PIX_FMT_YUV420P) {
+	if (frame->format != AV_PIX_FMT_YUV420P && frame->format != AV_PIX_FMT_NV12) {
 		// Assume this frame is hardware accelerated and we need to download it
 		// to CPU memory
 		swframe = av_frame_alloc();
@@ -978,11 +1004,42 @@ static int vpi_decode_submit_packet(vpi_decode_state_t *s, AVPacket *pkt,
     return 1;
 }
 
+#ifdef __vita__
+static void vpi_decode_loop_vita(vpi_decode_state_t *s)
+{
+    while (s->thread_running) {
+        // sceAvcdecDecode is synchronous, so we can always wait for packets
+        AVPacket *pkt = vpi_decode_get_next_packet(s, 1);
+        if (!pkt) {
+            continue;
+        }
+
+        int ret = vita_avcdec_decode(pkt->data, pkt->size, s->frame);
+        av_packet_free(&pkt);
+
+        if (ret > 0) {
+            vpi_publish_decoded_frame(s);
+        } else if (ret < 0) {
+            vpilog("sceAvcdecDecode failed: 0x%08X\n", ret);
+            vanilla_request_idr();
+        }
+    }
+}
+#endif
+
 void *vpi_decode_loop(void *arg)
 {
     vpi_decode_state_t *s = (vpi_decode_state_t *) arg;
     size_t outstanding_packets = 0;
     int idle_output_polls = 0;
+
+#ifdef __vita__
+    if (s->vita_hw) {
+        vpi_decode_loop_vita(s);
+        vpi_decode_stop(s);
+        return NULL;
+    }
+#endif
 
     while (s->thread_running) {
         // Wait for a packet from the event loop/console

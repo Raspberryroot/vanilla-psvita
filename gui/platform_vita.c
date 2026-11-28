@@ -1,0 +1,353 @@
+#include "platform_vita.h"
+
+#include <psp2/io/stat.h>
+#include <psp2/kernel/processmgr.h>
+#include <psp2/motion.h>
+#include <psp2/power.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <vanilla.h>
+
+#include "menu/menu.h"
+#include "ui/ui_priv.h"
+#include "ui/ui_util.h"
+
+// Memory configuration picked up by the VitaSDK runtime. Vanilla needs much
+// more heap than the default (SDL_ttf glyph caches, FFmpeg, event buffers),
+// and FFmpeg/libvanilla threads need more than the 32KB default stack.
+unsigned int _newlib_heap_size_user = 128 * 1024 * 1024;
+unsigned int _pthread_stack_default_user = 1 * 1024 * 1024;
+
+#define VITA_DATA_DIR "ux0:data/Vanilla"
+#define VITA_LOG_FILE VITA_DATA_DIR "/vanilla.log"
+
+// SDL's touch ID for the Vita's rear touchpad (front is 1)
+#define VITA_REAR_TOUCH_ID 2
+
+// How long a "tapped" button (e.g. SELECT -> minus) is held down for
+#define TAP_DURATION_MS 80
+
+#define MAX_REAR_FINGERS 8
+
+static FILE *log_file = NULL;
+static SDL_mutex *log_mutex = NULL;
+
+static int motion_started = 0;
+static Uint32 last_power_tick = 0;
+
+static struct {
+    int select_held;
+    int combo_used;
+
+    // SDL controller buttons whose press we consumed, so we also consume
+    // their release
+    Uint32 consumed_buttons;
+
+    // Which Vanilla button each consumed SDL button was translated to
+    int consumed_mapping[SDL_CONTROLLER_BUTTON_MAX];
+
+    // Pending release for a tapped button
+    int tap_button;
+    Uint32 tap_release_time;
+} combo = {0};
+
+static struct {
+    SDL_FingerID id;
+    int button;
+    int active;
+} rear_fingers[MAX_REAR_FINGERS];
+
+static int rear_button_count[2] = {0, 0}; // ZL, ZR
+
+void vpi_vita_init(void)
+{
+    // Run at the Vita's highest standard clock speeds. Decoding is done in
+    // hardware, but the UI, networking and audio all benefit.
+    scePowerSetArmClockFrequency(444);
+    scePowerSetBusClockFrequency(222);
+    scePowerSetGpuClockFrequency(222);
+    scePowerSetGpuXbarClockFrequency(166);
+
+    sceIoMkdir(VITA_DATA_DIR, 0777);
+
+    log_mutex = SDL_CreateMutex();
+    log_file = fopen(VITA_LOG_FILE, "w");
+
+    if (sceMotionStartSampling() >= 0) {
+        motion_started = 1;
+    }
+
+    memset(rear_fingers, 0, sizeof(rear_fingers));
+    for (int i = 0; i < SDL_CONTROLLER_BUTTON_MAX; i++) {
+        combo.consumed_mapping[i] = -1;
+    }
+    combo.tap_button = -1;
+
+    // Only the front touchscreen should behave like a mouse. The rear
+    // touchpad is handled separately as ZL/ZR.
+    SDL_SetHint(SDL_HINT_VITA_TOUCH_MOUSE_DEVICE, "0");
+}
+
+void vpi_vita_quit(void)
+{
+    if (motion_started) {
+        sceMotionStopSampling();
+        motion_started = 0;
+    }
+
+    if (log_file) {
+        fclose(log_file);
+        log_file = NULL;
+    }
+
+    if (log_mutex) {
+        SDL_DestroyMutex(log_mutex);
+        log_mutex = NULL;
+    }
+}
+
+void vpi_vita_log_va(const char *fmt, va_list va)
+{
+    if (!log_file) {
+        return;
+    }
+
+    if (log_mutex) SDL_LockMutex(log_mutex);
+    vfprintf(log_file, fmt, va);
+    size_t len = strlen(fmt);
+    if (len == 0 || fmt[len - 1] != '\n') {
+        fputc('\n', log_file);
+    }
+    fflush(log_file);
+    if (log_mutex) SDL_UnlockMutex(log_mutex);
+}
+
+static int in_game(vui_context_t *vui)
+{
+    return vui->game_mode && !vui->show_hud;
+}
+
+static void send_button(vui_context_t *vui, int vanilla_btn, int pressed)
+{
+    if (!pressed) {
+        // Always release on the console side, so nothing stays held if the
+        // Vanilla menu was opened in the middle of a press
+        vanilla_set_button(vanilla_btn, 0);
+    }
+
+    if (in_game(vui)) {
+        if (pressed) {
+            vanilla_set_button(vanilla_btn, INT16_MAX);
+        }
+    } else if (pressed) {
+        vui_process_keydown(vui, vanilla_btn);
+    } else {
+        vui_process_keyup(vui, vanilla_btn);
+    }
+}
+
+static void tap_button(vui_context_t *vui, int vanilla_btn)
+{
+    if (in_game(vui)) {
+        // Hold briefly so the console registers it, released in update
+        vanilla_set_button(vanilla_btn, INT16_MAX);
+        combo.tap_button = vanilla_btn;
+        combo.tap_release_time = SDL_GetTicks() + TAP_DURATION_MS;
+    } else {
+        vui_process_keydown(vui, vanilla_btn);
+        vui_process_keyup(vui, vanilla_btn);
+    }
+}
+
+static int combo_target(int sdl_button)
+{
+    switch (sdl_button) {
+    case SDL_CONTROLLER_BUTTON_Y:             return VANILLA_BTN_HOME; // Triangle
+    case SDL_CONTROLLER_BUTTON_X:             return VANILLA_BTN_TV;   // Square
+    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:  return VANILLA_BTN_L3;
+    case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return VANILLA_BTN_R3;
+    }
+    return -1;
+}
+
+static int handle_controller_button(vui_context_t *vui, const SDL_ControllerButtonEvent *ev)
+{
+    int button = ev->button;
+    int pressed = (ev->state == SDL_PRESSED);
+
+    if (button < 0 || button >= SDL_CONTROLLER_BUTTON_MAX) {
+        return 0;
+    }
+
+    if (button == SDL_CONTROLLER_BUTTON_BACK) {
+        if (pressed) {
+            combo.select_held = 1;
+            combo.combo_used = 0;
+        } else {
+            combo.select_held = 0;
+            if (!combo.combo_used) {
+                // SELECT on its own acts as the GamePad's minus button
+                tap_button(vui, VANILLA_BTN_MINUS);
+            }
+        }
+        return 1;
+    }
+
+    Uint32 mask = 1u << button;
+
+    if (!pressed && (combo.consumed_buttons & mask)) {
+        // Release of a button whose press was part of a combo
+        combo.consumed_buttons &= ~mask;
+        int target = combo.consumed_mapping[button];
+        combo.consumed_mapping[button] = -1;
+        if (target >= 0) {
+            send_button(vui, target, 0);
+        }
+        return 1;
+    }
+
+    if (pressed && combo.select_held) {
+        if (button == SDL_CONTROLLER_BUTTON_START) {
+            combo.combo_used = 1;
+            combo.consumed_buttons |= mask;
+            combo.consumed_mapping[button] = -1;
+            vpi_menu_action(vui, VPI_ACTION_ESCAPE);
+            return 1;
+        }
+
+        int target = combo_target(button);
+        if (target >= 0) {
+            combo.combo_used = 1;
+            combo.consumed_buttons |= mask;
+            combo.consumed_mapping[button] = target;
+            send_button(vui, target, 1);
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+static void update_rear_button(vui_context_t *vui, int zone, int delta)
+{
+    int before = rear_button_count[zone];
+    rear_button_count[zone] = intmax(0, before + delta);
+    int after = rear_button_count[zone];
+
+    int button = (zone == 0) ? VANILLA_BTN_ZL : VANILLA_BTN_ZR;
+    if (before == 0 && after > 0 && in_game(vui)) {
+        vanilla_set_button(button, INT16_MAX);
+    } else if (before > 0 && after == 0) {
+        // Always send releases (see send_button)
+        vanilla_set_button(button, 0);
+    }
+}
+
+static int handle_rear_touch(vui_context_t *vui, const SDL_TouchFingerEvent *ev)
+{
+    int slot = -1;
+    for (int i = 0; i < MAX_REAR_FINGERS; i++) {
+        if (rear_fingers[i].active && rear_fingers[i].id == ev->fingerId) {
+            slot = i;
+            break;
+        }
+    }
+
+    if (ev->type == SDL_FINGERUP) {
+        if (slot >= 0) {
+            update_rear_button(vui, rear_fingers[slot].button, -1);
+            rear_fingers[slot].active = 0;
+        }
+        return 1;
+    }
+
+    // Left half of the rear touchpad is ZL, right half is ZR (as seen from
+    // the front, which is how SDL reports it)
+    int zone = (ev->x < 0.5f) ? 0 : 1;
+
+    if (slot < 0) {
+        for (int i = 0; i < MAX_REAR_FINGERS; i++) {
+            if (!rear_fingers[i].active) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            return 1;
+        }
+        rear_fingers[slot].active = 1;
+        rear_fingers[slot].id = ev->fingerId;
+        rear_fingers[slot].button = zone;
+        update_rear_button(vui, zone, 1);
+    } else if (rear_fingers[slot].button != zone) {
+        // Finger slid across the middle
+        update_rear_button(vui, rear_fingers[slot].button, -1);
+        rear_fingers[slot].button = zone;
+        update_rear_button(vui, zone, 1);
+    }
+
+    return 1;
+}
+
+int vpi_vita_handle_event(vui_context_t *vui, const SDL_Event *ev)
+{
+    switch (ev->type) {
+    case SDL_CONTROLLERBUTTONDOWN:
+    case SDL_CONTROLLERBUTTONUP:
+        return handle_controller_button(vui, &ev->cbutton);
+    case SDL_FINGERDOWN:
+    case SDL_FINGERUP:
+    case SDL_FINGERMOTION:
+        if (ev->tfinger.touchId == VITA_REAR_TOUCH_ID) {
+            return handle_rear_touch(vui, &ev->tfinger);
+        }
+        break;
+    }
+
+    return 0;
+}
+
+static void update_motion(vui_context_t *vui)
+{
+    if (!motion_started || !in_game(vui)) {
+        return;
+    }
+
+    SceMotionState state;
+    if (sceMotionGetState(&state) < 0) {
+        return;
+    }
+
+    // Convert from the Vita's motion axes to the convention SDL (and
+    // therefore the rest of Vanilla) uses: X right, Y up, Z towards player.
+    // This is the same remapping Vita Moonlight uses for DS4 emulation.
+    static const float GRAVITY = 9.80665f;
+    vanilla_set_button(VANILLA_SENSOR_ACCEL_X, pack_float(state.acceleration.x * GRAVITY));
+    vanilla_set_button(VANILLA_SENSOR_ACCEL_Y, pack_float(state.acceleration.z * GRAVITY));
+    vanilla_set_button(VANILLA_SENSOR_ACCEL_Z, pack_float(-state.acceleration.y * GRAVITY));
+    vanilla_set_button(VANILLA_SENSOR_GYRO_PITCH, pack_float(state.angularVelocity.x));
+    vanilla_set_button(VANILLA_SENSOR_GYRO_YAW, pack_float(state.angularVelocity.z));
+    vanilla_set_button(VANILLA_SENSOR_GYRO_ROLL, pack_float(-state.angularVelocity.y));
+}
+
+void vpi_vita_update(vui_context_t *vui)
+{
+    Uint32 now = SDL_GetTicks();
+
+    // Release tapped buttons
+    if (combo.tap_button >= 0 && SDL_TICKS_PASSED(now, combo.tap_release_time)) {
+        vanilla_set_button(combo.tap_button, 0);
+        combo.tap_button = -1;
+    }
+
+    // Keep the Vita from dimming or sleeping while the user is playing with
+    // only touch/motion input
+    if (vui->game_mode && SDL_TICKS_PASSED(now, last_power_tick + 1000)) {
+        sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
+        sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_OLED_DIMMING);
+        last_power_tick = now;
+    }
+
+    update_motion(vui);
+}

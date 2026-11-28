@@ -23,6 +23,10 @@
 #include <windows.h>
 #endif
 
+#ifdef __vita__
+#include "platform_vita.h"
+#endif
+
 #define SCREEN_WIDTH    854
 #define SCREEN_HEIGHT   480
 
@@ -33,6 +37,10 @@ void display_cli_help(char **argv);
 int main(int argc, char **argv)
 {
     int ret = 1;
+
+#ifdef __vita__
+    vpi_vita_init();
+#endif
 
     // Determine whether we're overriding the fullscreen setting in the config
     int override_fs = -1;
@@ -144,6 +152,10 @@ exit:
 
 exit_config:
     vpi_config_free();
+
+#ifdef __vita__
+    vpi_vita_quit();
+#endif
 
     return ret;
 }

@@ -435,6 +435,99 @@ list(APPEND VANILLA_GUI_SRC
     ui/ui_keyboard.c
 )
 
+if (VITA)
+    # PlayStation Vita build (VitaSDK). Dependencies are expected to be
+    # installed into the VitaSDK sysroot, see vita/build-deps.sh.
+    include("${VITASDK}/share/vita.cmake" REQUIRED)
+
+    set(VITA_APP_NAME "Vanilla")
+    set(VITA_TITLEID  "VNLA00001")
+    set(VITA_VERSION  "01.00")
+
+    # ATTRIBUTE2=12 lets the app use the extended memory budget
+    set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d ATTRIBUTE2=12")
+
+    list(APPEND VANILLA_GUI_SRC
+        platform_vita.c
+        vita/vita_avcdec.c
+    )
+
+    add_library(vanillagui STATIC ${VANILLA_GUI_SRC})
+    add_executable(vanilla main.c)
+    target_link_libraries(vanilla PRIVATE vanillagui)
+
+    set(_vita_sysroot "${VITASDK}/arm-vita-eabi")
+    foreach(_target vanillagui vanilla)
+        target_include_directories(${_target} PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/../lib"
+            "${CMAKE_CURRENT_SOURCE_DIR}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/.."
+            "${_vita_sysroot}/include/SDL2"
+            "${_vita_sysroot}/include/libxml2"
+        )
+    endforeach()
+
+    # Static libraries, in dependency order
+    target_link_libraries(vanillagui PUBLIC
+        libvanilla
+        SDL2_ttf
+        freetype
+        SDL2_image
+        SDL2
+        xml2
+        avformat
+        avcodec
+        swscale
+        avutil
+        z
+        pthread
+        m
+        stdc++
+        # Vita system libraries (SDL2 + Vanilla)
+        SceVideodec_stub
+        SceAppMgr_stub
+        SceAppUtil_stub
+        SceAudio_stub
+        SceAudioIn_stub
+        SceCommonDialog_stub
+        SceCtrl_stub
+        SceDisplay_stub
+        SceGxm_stub
+        SceHid_stub
+        SceIme_stub
+        SceKernelDmacMgr_stub
+        SceMotion_stub
+        SceNet_stub
+        SceNetCtl_stub
+        ScePower_stub
+        SceSysmodule_stub
+        SceTouch_stub
+    )
+
+    # Self + VPK
+    vita_create_self(eboot.bin vanilla UNSAFE)
+
+    set(_vita_res "${CMAKE_CURRENT_SOURCE_DIR}/../vita/sce_sys")
+    set(_vita_vpk_files
+        FILE "${_vita_res}/icon0.png" sce_sys/icon0.png
+        FILE "${_vita_res}/livearea/contents/bg.png" sce_sys/livearea/contents/bg.png
+        FILE "${_vita_res}/livearea/contents/startup.png" sce_sys/livearea/contents/startup.png
+        FILE "${_vita_res}/livearea/contents/template.xml" sce_sys/livearea/contents/template.xml
+    )
+    file(GLOB_RECURSE _vita_assets RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/assets" "${CMAKE_CURRENT_SOURCE_DIR}/assets/*")
+    foreach(_asset ${_vita_assets})
+        list(APPEND _vita_vpk_files FILE "${CMAKE_CURRENT_SOURCE_DIR}/assets/${_asset}" "assets/${_asset}")
+    endforeach()
+
+    vita_create_vpk(Vanilla.vpk ${VITA_TITLEID} eboot.bin
+        VERSION ${VITA_VERSION}
+        NAME ${VITA_APP_NAME}
+        ${_vita_vpk_files}
+    )
+
+    return()
+endif()
+
 if (ANDROID)
     list(APPEND VANILLA_GUI_SRC
         platform_android.c
