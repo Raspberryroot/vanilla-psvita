@@ -48,6 +48,8 @@ The Vita is missing some GamePad buttons, so they're mapped like this:
 | Gyro / accel    | Vita motion sensors                    |
 | Vanilla menu    | SELECT + START                         |
 
+In Settings, **Swap L/R and ZL/ZR** turns the shoulder buttons into ZL/ZR and the rear touchpad into L/R (handy for games that use ZL/ZR a lot).
+
 On a PS TV with a DualShock, L2/R2/L3/R3 work directly.
 
 ## Tips

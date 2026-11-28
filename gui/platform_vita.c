@@ -610,6 +610,12 @@ static void tap_button(vui_context_t *vui, int vanilla_btn)
     }
 }
 
+// With "Swap L/R and ZL/ZR" on, the shoulder buttons are ZL/ZR (in game)
+// and the rear touchpad is L/R. The button each press went to is remembered,
+// so a release always matches its press even if the setting changes.
+static int shoulder_sent[2] = {-1, -1};
+static int rear_sent[2] = {VANILLA_BTN_ZL, VANILLA_BTN_ZR};
+
 static int combo_target(int sdl_button)
 {
     switch (sdl_button) {
@@ -676,6 +682,22 @@ static int handle_controller_button(vui_context_t *vui, const SDL_ControllerButt
         }
     }
 
+    if (button == SDL_CONTROLLER_BUTTON_LEFTSHOULDER || button == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) {
+        int side = (button == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+        if (pressed) {
+            // Only in game: the menus keep using L/R
+            if (vpi_config.swap_shoulders && in_game(vui)) {
+                shoulder_sent[side] = side ? VANILLA_BTN_ZR : VANILLA_BTN_ZL;
+                send_button(vui, shoulder_sent[side], 1);
+                return 1;
+            }
+        } else if (shoulder_sent[side] >= 0) {
+            send_button(vui, shoulder_sent[side], 0);
+            shoulder_sent[side] = -1;
+            return 1;
+        }
+    }
+
     return 0;
 }
 
@@ -685,7 +707,12 @@ static void update_rear_button(vui_context_t *vui, int zone, int delta)
     rear_button_count[zone] = intmax(0, before + delta);
     int after = rear_button_count[zone];
 
-    int button = (zone == 0) ? VANILLA_BTN_ZL : VANILLA_BTN_ZR;
+    if (before == 0 && after > 0) {
+        rear_sent[zone] = vpi_config.swap_shoulders
+            ? ((zone == 0) ? VANILLA_BTN_L : VANILLA_BTN_R)
+            : ((zone == 0) ? VANILLA_BTN_ZL : VANILLA_BTN_ZR);
+    }
+    int button = rear_sent[zone];
     if (before == 0 && after > 0 && in_game(vui)) {
         vanilla_set_button(button, INT16_MAX);
     } else if (before > 0 && after == 0) {
@@ -712,7 +739,8 @@ static int handle_rear_touch(vui_context_t *vui, const SDL_TouchFingerEvent *ev)
         return 1;
     }
 
-    // Left half of the rear touchpad's top area is ZL, right half is ZR (as
+    // Left half of the rear touchpad's top area is ZL, right half is ZR, or
+    // L/R with "Swap L/R and ZL/ZR" on (as
     // seen from the front, which is how SDL reports it); the rest does
     // nothing (-1)
     float active_height = vpi_config.rear_touch_percent / 100.0f; // 0 = top edge, 1 = bottom edge

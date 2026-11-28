@@ -38,6 +38,8 @@ typedef struct {
     // PS Vita: how much of the rear touchpad (from the top, in percent) acts
     // as ZL/ZR; 0 = off
     int rear_touch_percent;
+    // PS Vita: shoulder buttons act as ZL/ZR and the rear touchpad as L/R
+    int swap_shoulders;
 } vpi_config_t;
 
 extern vpi_config_t vpi_config;

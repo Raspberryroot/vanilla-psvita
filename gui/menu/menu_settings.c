@@ -125,12 +125,15 @@ static void toggle_hwdec(vui_context_t *vui, int button, void *v)
 static const int REAR_TOUCH_STEPS[] = {10, 15, 20, 25, 30, 40, 50, 75, 100, 0};
 #define REAR_TOUCH_STEP_COUNT (sizeof(REAR_TOUCH_STEPS) / sizeof(REAR_TOUCH_STEPS[0]))
 
+static int rear_touch_button = -1;
+
 static void rear_touch_label(char *buf, size_t size)
 {
+    const char *buttons = vpi_config.swap_shoulders ? "L/R" : "ZL/ZR";
     if (vpi_config.rear_touch_percent <= 0) {
-        snprintf(buf, size, "Rear Touch ZL/ZR: Off");
+        snprintf(buf, size, "Rear Touch %s: Off", buttons);
     } else {
-        snprintf(buf, size, "Rear Touch ZL/ZR: Top %i%%", vpi_config.rear_touch_percent);
+        snprintf(buf, size, "Rear Touch %s: Top %i%%", buttons, vpi_config.rear_touch_percent);
     }
 }
 
@@ -149,6 +152,27 @@ static void cycle_rear_touch(vui_context_t *vui, int button, void *v)
     char label[64];
     rear_touch_label(label, sizeof(label));
     vui_button_update_text(vui, button, label);
+}
+
+static void swap_shoulders_label(char *buf, size_t size)
+{
+    snprintf(buf, size, vpi_config.swap_shoulders ? "Swap L/R and ZL/ZR: On" : "Swap L/R and ZL/ZR: Off");
+}
+
+static void toggle_swap_shoulders(vui_context_t *vui, int button, void *v)
+{
+    vpi_config.swap_shoulders = !vpi_config.swap_shoulders;
+    vpi_config_save();
+
+    char label[64];
+    swap_shoulders_label(label, sizeof(label));
+    vui_button_update_text(vui, button, label);
+
+    // The rear touchpad's label names the buttons it acts as
+    if (rear_touch_button >= 0) {
+        rear_touch_label(label, sizeof(label));
+        vui_button_update_text(vui, rear_touch_button, label);
+    }
 }
 #endif
 
@@ -229,11 +253,19 @@ void vpi_menu_settings(vui_context_t *vui, void *v)
 #endif
 
 #ifdef __vita__
+    int REAR_TOUCH_SETTING = sc;
     char rear_touch_text[64];
     rear_touch_label(rear_touch_text, sizeof(rear_touch_text));
     SETTINGS_NAMES[sc] = VPI_LANG_CONTROLS;
     SETTINGS_TEXT[sc] = rear_touch_text;
     SETTINGS_ACTION[sc] = cycle_rear_touch;
+    sc++;
+
+    char swap_shoulders_text[64];
+    swap_shoulders_label(swap_shoulders_text, sizeof(swap_shoulders_text));
+    SETTINGS_NAMES[sc] = VPI_LANG_CONTROLS;
+    SETTINGS_TEXT[sc] = swap_shoulders_text;
+    SETTINGS_ACTION[sc] = toggle_swap_shoulders;
     sc++;
 #endif
 
@@ -251,6 +283,10 @@ void vpi_menu_settings(vui_context_t *vui, void *v)
         int col = index % COLS;
         buttons[index] = vui_button_create(vui, btnx + btnw * col, btny + BTN_SZ * row, btnw, BTN_SZ, SETTINGS_TEXT[index] ? SETTINGS_TEXT[index] : lang(SETTINGS_NAMES[index]), 0, VUI_BUTTON_STYLE_BUTTON, fglayer, SETTINGS_ACTION[index], (void *) (intptr_t) fglayer);
 	}
+
+#ifdef __vita__
+    rear_touch_button = buttons[REAR_TOUCH_SETTING];
+#endif
 
 #ifdef VANILLA_POLKIT_AVAILABLE
     // Make root password skip button checkable
