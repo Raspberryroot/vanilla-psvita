@@ -50,7 +50,7 @@ int sceAvcdecSetLowDelayModeNongameapp(SceVideodecType codec, int mode);
 
 // Arrival times of recently fed access units, indexed by their sequence
 // number (which we pass to the decoder as the PTS)
-#define ARRIVAL_HISTORY 64
+#define ARRIVAL_HISTORY 128
 #define SLOT_STRIDE      ALIGN(PICTURE_SIZE, 256 * 1024)
 
 static SceAvcdecCtrl decoder;
@@ -83,19 +83,16 @@ static _Atomic unsigned int stat_skipped = 0;
 static uint32_t au_sequence = 0;
 static int64_t au_arrival[ARRIVAL_HISTORY];
 
-// Backlog handling and tracing (see drain_backlog below)
-#define DRAIN_MAX_PER_CALL   8
-#define DRAIN_GIVE_UP_FAILS  3
-#define DRAIN_GIVE_UP_NOOPS  30
-#define RESYNC_AFTER_US      300000
-#define RESYNC_MIN_GAP_US    3000000
-
-enum { DRAIN_UNTESTED, DRAIN_WORKS, DRAIN_BROKEN };
-static int drain_state = DRAIN_UNTESTED;
-static unsigned int drain_fail_count = 0;
-static unsigned int drain_noop_count = 0;
-static uint8_t param_sets[256];
-static size_t param_sets_size = 0;
+// Backlog handling and tracing (see "Backlog handling" below)
+// Never call the decoder sooner than this after the previous call. User logs
+// show that calls in quick succession (a burst of frames after a network
+// hiccup) are when the decoder "skips" a picture and from then on holds one
+// more frame back for good. Bursts get spread out a little instead.
+#define MIN_CALL_SPACING_US  11000
+#define RESYNC_AFTER_US      500000
+#define RESYNC_MIN_GAP_US    5000000
+#define BASELINE_START_CALL  10
+#define BASELINE_END_CALL    60
 
 // Fed access units that haven't produced a picture yet
 static unsigned int held_pictures = 0;
@@ -103,11 +100,16 @@ static int64_t held_since_us = 0;
 static int64_t last_resync_us = 0;
 static _Atomic int resync_wanted = 0;
 static int resync_useless = 0;
-static int resync_check_calls = 0;
+// How many pictures a fresh decoder holds once settled (the lowest we can
+// get back to by resyncing); measured over calls BASELINE_START_CALL to
+// BASELINE_END_CALL after creating the decoder
+static unsigned int baseline_held = 0;
+static unsigned int calls_since_create = 0;
+static unsigned int held_before_resync = 0;
+static int have_resynced = 0;
 
-static _Atomic unsigned int stat_drained = 0;
-static _Atomic unsigned int stat_drain_calls = 0;
 static _Atomic unsigned int stat_resyncs = 0;
+static _Atomic unsigned long long stat_paced_us = 0;
 
 // Detailed per-call trace for the first calls after (re)creating the decoder,
 // and for unusual calls, so the log shows exactly what the decoder does
@@ -189,6 +191,7 @@ static int open_with_refs(unsigned int refs)
     decoder_query = query;
     held_pictures = 0;
     held_since_us = 0;
+    calls_since_create = 0;
     trace_calls_left = TRACE_CALLS_AFTER_CREATE;
 
     // Output memory may still be around from the previous session (see
@@ -249,22 +252,16 @@ static void release_slot(void *opaque, uint8_t *data)
 // ---------------------------------------------------------------------------
 // Backlog handling
 //
-// Every access unit from the Wii U holds exactly one picture, and in normal
-// operation the decoder hands that picture straight back. But user logs show
-// that now and then a call returns nothing (typically right after a network
-// hiccup delivered a burst of frames), and from then on every call returns
-// the picture of the access unit *before*, because we can only ever take one
-// picture per call. Each of these events adds one frame (16.7 ms) of latency
-// for the rest of the session.
-//
-// So whenever the decoder holds pictures back, we try to get them out:
-//  1. "Drain": feed it an access unit that contains no picture (just the
-//     SPS/PPS from the last IDR frame, which is legal to repeat). If the
-//     decoder hands back a held picture in return, we've caught up a frame
-//     without disturbing anything.
-//  2. "Resync": if draining doesn't work on this hardware, ask the Wii U for
-//     an IDR frame and start a fresh decoder on it (see
-//     vita_avcdec_wants_resync).
+// The Vita's decoder holds a fixed number of pictures back before returning
+// them (3 for a fresh decoder with our settings) and returns at most one per
+// call. Now and then a call returns nothing, mostly when calls come in quick
+// succession after a network hiccup, and from then on it holds one more for
+// good: 16.7 ms more delay each time. It only releases pictures when given
+// new ones; neither picture-less input nor extra filler pictures get them
+// out (tested on hardware). So we:
+//  1. space calls out a little so bursts are less likely to cause this, and
+//  2. if it does happen, ask the Wii U for an IDR frame and start a fresh
+//     decoder on it ("resync"), which gets back down to the baseline.
 // ---------------------------------------------------------------------------
 
 
@@ -299,33 +296,6 @@ static void describe_nals(const uint8_t *data, size_t size, char *out, size_t ou
             len += snprintf(out + len, out_size - len, "%s%dx%d", i ? "," : "", types[i], counts[i]);
         } else {
             len += snprintf(out + len, out_size - len, "%s%d", i ? "," : "", types[i]);
-        }
-    }
-}
-
-// Remember the SPS/PPS in front of an IDR frame for draining
-static void save_param_sets(const uint8_t *data, size_t size)
-{
-    if (size < 5 || data[0] != 0 || data[1] != 0 || data[2] != 0 || data[3] != 1 || (data[4] & 0x1F) != 7) {
-        return;
-    }
-    // Everything up to the first slice NAL unit
-    for (size_t i = 4; i + 3 < size; i++) {
-        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
-            int t = data[i + 3] & 0x1F;
-            if (t != 7 && t != 8) {
-                size_t end = i;
-                if (end > 0 && data[end - 1] == 0) {
-                    end--; // 4-byte start code
-                }
-                if (end <= sizeof(param_sets) - ES_PADDING) {
-                    memcpy(param_sets, data, end);
-                    memset(param_sets + end, 0, ES_PADDING);
-                    param_sets_size = end;
-                }
-                return;
-            }
-            i += 3;
         }
     }
 }
@@ -385,50 +355,6 @@ static int picture_sequence(const SceAvcdecPicture *picture, uint32_t newest, ui
     return 0;
 }
 
-// Try to pull held-back pictures out of the decoder. `picture`/`out_seq`
-// hold the newest picture so far and are updated in place (same slot).
-static void drain_backlog(int slot, uint32_t newest, SceAvcdecPicture *picture, uint32_t *out_seq, int *have_picture)
-{
-    if (drain_state == DRAIN_BROKEN || param_sets_size == 0) {
-        return;
-    }
-
-    for (int i = 0; i < DRAIN_MAX_PER_CALL && held_pictures > 0; i++) {
-        SceAvcdecPicture drained;
-        int got = 0;
-        atomic_fetch_add(&stat_drain_calls, 1);
-        int ret = decode_one(param_sets, param_sets_size, 0xFFFFFFFF, slot, &drained, &got);
-
-        if (ret < 0) {
-            vpilog("Drain attempt failed: 0x%08X\n", ret);
-            if (++drain_fail_count >= DRAIN_GIVE_UP_FAILS) {
-                vpilog("Draining held pictures doesn't work here, falling back to IDR resync\n");
-                drain_state = DRAIN_BROKEN;
-            }
-            return;
-        }
-
-        uint32_t s;
-        if (!got || !picture_sequence(&drained, newest, &s) || (*have_picture && s <= *out_seq)) {
-            if (drain_state == DRAIN_UNTESTED && ++drain_noop_count >= DRAIN_GIVE_UP_NOOPS) {
-                vpilog("Decoder never returns held pictures for a parameter-set access unit, falling back to IDR resync\n");
-                drain_state = DRAIN_BROKEN;
-            }
-            return;
-        }
-
-        if (drain_state != DRAIN_WORKS) {
-            vpilog("Draining works: decoder returned held picture %u (newest fed %u)\n", s, newest);
-            drain_state = DRAIN_WORKS;
-        }
-        *picture = drained;
-        *out_seq = s;
-        *have_picture = 1;
-        held_pictures = newest - s;
-        atomic_fetch_add(&stat_drained, 1);
-    }
-}
-
 int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFrame *frame)
 {
     if (!decoder_created) {
@@ -448,7 +374,6 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFram
     }
     memcpy(es_buffer, data, size);
     memset(es_buffer + size, 0, ES_PADDING);
-    save_param_sets(data, size);
 
     // Pick an output slot nobody is using. If the renderer is somehow holding
     // all of them, we still have to decode (the next frames depend on this
@@ -473,7 +398,14 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFram
     uint32_t seq = au_sequence++;
     au_arrival[seq % ARRIVAL_HISTORY] = arrival;
 
+    // Spread out bursts (see MIN_CALL_SPACING_US)
     int64_t call_start = now_us();
+    if (last_decode_us && call_start - last_decode_us < MIN_CALL_SPACING_US) {
+        int64_t wait = MIN_CALL_SPACING_US - (call_start - last_decode_us);
+        atomic_fetch_add(&stat_paced_us, (unsigned long long) wait);
+        sceKernelDelayThread((SceUInt) wait);
+        call_start = now_us();
+    }
     int64_t since_previous = last_decode_us ? call_start - last_decode_us : -1;
     last_decode_us = call_start;
 
@@ -517,33 +449,35 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFram
                held_pictures);
     }
 
-    // Catch up if the decoder is holding pictures back
-    if (held_pictures > 0) {
-        drain_backlog(slot, seq, &picture, &out_seq, &have_picture);
-        got = got || have_picture;
+    // Learn how many pictures a settled fresh decoder holds
+    calls_since_create++;
+    if (calls_since_create == BASELINE_START_CALL) {
+        baseline_held = held_pictures;
+    } else if (calls_since_create > BASELINE_START_CALL && calls_since_create <= BASELINE_END_CALL) {
+        if (held_pictures < baseline_held) baseline_held = held_pictures;
+        if (calls_since_create == BASELINE_END_CALL) {
+            vpilog("Decoder settled on holding %u pictures back\n", baseline_held);
+            if (have_resynced && baseline_held >= held_before_resync) {
+                vpilog("Resync didn't reduce the delay, not resyncing again\n");
+                resync_useless = 1;
+            }
+        }
     }
 
-    // If draining doesn't work, have the caller resync on an IDR frame
+    // If the decoder holds more pictures than a fresh one would (it "skipped"
+    // a picture at some point), have the caller resync on an IDR frame: a
+    // short hitch, then up to several frames less delay
     int64_t now = now_us();
-    if (held_pictures == 0) {
+    if (calls_since_create <= BASELINE_END_CALL || held_pictures <= baseline_held) {
         held_since_us = 0;
     } else {
         if (!held_since_us) {
             held_since_us = now;
         }
-        if (drain_state == DRAIN_BROKEN && !resync_useless
+        if (!resync_useless
             && now - held_since_us >= RESYNC_AFTER_US
             && now - last_resync_us >= RESYNC_MIN_GAP_US) {
             atomic_store(&resync_wanted, 1);
-        }
-    }
-
-    // A fresh decoder that immediately holds pictures back again makes
-    // resyncing pointless
-    if (resync_check_calls > 0) {
-        if (--resync_check_calls == 0 && held_pictures > 0) {
-            vpilog("Fresh decoder holds %u pictures right away, resyncing won't help; stopping resyncs\n", held_pictures);
-            resync_useless = 1;
         }
     }
 
@@ -610,18 +544,18 @@ int vita_avcdec_resync(void)
     atomic_store(&resync_wanted, 0);
     last_resync_us = now_us();
     atomic_fetch_add(&stat_resyncs, 1);
+    held_before_resync = held;
+    have_resynced = 1;
     int ret = vita_avcdec_reset();
-    resync_check_calls = 3;
-    vpilog("Resynced decoder on an IDR frame (it was holding %u pictures)\n", held);
+    vpilog("Resynced decoder on an IDR frame (it was holding %u pictures, a fresh one holds %u)\n", held, baseline_held);
     return ret;
 }
 
-void vita_avcdec_get_backlog_stats(unsigned int *drained, unsigned int *drain_calls, unsigned int *resyncs, int *drain_mode)
+void vita_avcdec_get_backlog_stats(unsigned int *baseline, unsigned int *paced_ms, unsigned int *resyncs)
 {
-    *drained = atomic_exchange(&stat_drained, 0);
-    *drain_calls = atomic_exchange(&stat_drain_calls, 0);
+    *baseline = baseline_held;
+    *paced_ms = (unsigned int) (atomic_exchange(&stat_paced_us, 0) / 1000);
     *resyncs = atomic_load(&stat_resyncs);
-    *drain_mode = drain_state;
 }
 
 int vita_avcdec_reset(void)
@@ -643,6 +577,7 @@ int vita_avcdec_reset(void)
     decoder_created = 1;
     held_pictures = 0;
     held_since_us = 0;
+    calls_since_create = 0;
     trace_calls_left = TRACE_CALLS_AFTER_CREATE;
     return 0;
 }

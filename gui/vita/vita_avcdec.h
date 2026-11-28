@@ -45,15 +45,15 @@ int vita_avcdec_reset(void);
 // How long the current decode call has been running, 0 if not decoding
 unsigned int vita_avcdec_busy_ms(void);
 
-// The decoder has been holding pictures back for a while and draining them
-// doesn't work. The caller should request an IDR frame and call
-// vita_avcdec_resync() right before feeding it.
+// The decoder has been holding more pictures back than a fresh one would.
+// The caller should request an IDR frame and call vita_avcdec_resync() right
+// before feeding it.
 int vita_avcdec_wants_resync(void);
 int vita_avcdec_resync(void);
 
-// Pictures recovered by draining and number of drain calls since the last
-// call; total resyncs; drain mode (0 untested, 1 works, 2 doesn't work)
-void vita_avcdec_get_backlog_stats(unsigned int *drained, unsigned int *drain_calls, unsigned int *resyncs, int *drain_mode);
+// How many pictures a fresh decoder holds, how long decode calls were delayed
+// to space them out (ms, since the last call), and total resyncs
+void vita_avcdec_get_backlog_stats(unsigned int *baseline, unsigned int *paced_ms, unsigned int *resyncs);
 
 // Output frames carry pipeline timestamps (all av_gettime_relative()):
 // pts = arrival of the access unit, pkt_dts = start of the decode call that

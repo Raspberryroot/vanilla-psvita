@@ -403,15 +403,12 @@ static void *watchdog_main(void *arg)
 
         unsigned int depth_avg_x10, depth_max, no_output, skipped;
         vita_avcdec_get_depth_stats(&depth_avg_x10, &depth_max, &no_output, &skipped);
-        unsigned int drained, drain_calls, resyncs;
-        int drain_mode;
-        vita_avcdec_get_backlog_stats(&drained, &drain_calls, &resyncs, &drain_mode);
+        unsigned int baseline, paced_ms, resyncs;
+        vita_avcdec_get_backlog_stats(&baseline, &paced_ms, &resyncs);
         if (new_decoded) {
-            static const char *const modes[] = { "untested", "works", "doesn't work" };
-            snprintf(buf, sizeof(buf), "decoder holds back avg %u.%u frames (max %u), %u decode calls returned no picture; "
-                     "drain %s (%u recovered in %u tries), %u resyncs so far",
-                     depth_avg_x10 / 10, depth_avg_x10 % 10, depth_max, no_output,
-                     modes[drain_mode >= 0 && drain_mode <= 2 ? drain_mode : 0], drained, drain_calls, resyncs);
+            snprintf(buf, sizeof(buf), "decoder holds back avg %u.%u frames (max %u, fresh decoder %u), %u decode calls returned no picture; "
+                     "bursts spaced out by %u ms total, %u resyncs so far",
+                     depth_avg_x10 / 10, depth_avg_x10 % 10, depth_max, baseline, no_output, paced_ms, resyncs);
             log_line("", buf);
         }
 
