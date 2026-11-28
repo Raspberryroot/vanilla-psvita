@@ -135,6 +135,24 @@ static void *watchdog_main(void *arg)
                  current_stage);
         log_line("", buf);
 
+        // Network statistics for the video stream
+        vanilla_video_stats_t net;
+        vanilla_get_video_stats(&net);
+        if (net.packets && net.elapsed_ms) {
+            unsigned int kbps = (unsigned int) ((unsigned long long) net.bytes * 8 / net.elapsed_ms);
+            unsigned int expected = net.packets + net.lost;
+            unsigned int loss_permille = expected ? net.lost * 1000 / expected : 0;
+            snprintf(buf, sizeof(buf),
+                     "network: %u.%u Mbit/s, %u packets/s, loss %u.%u%% (%u lost, %u late), "
+                     "queue delay avg %u ms max %u ms, console clock %u.%u%%",
+                     kbps / 1000, (kbps % 1000) / 100,
+                     net.packets * 1000 / net.elapsed_ms,
+                     loss_permille / 10, loss_permille % 10, net.lost, net.late,
+                     net.delay_avg_us / 1000, net.delay_max_us / 1000,
+                     net.clock_permille / 10, net.clock_permille % 10);
+            log_line("", buf);
+        }
+
         unsigned int busy_ms = vita_avcdec_busy_ms();
         if (busy_ms > 500) {
             snprintf(buf, sizeof(buf), "WARNING: hardware decoder call has not returned for %u ms", busy_ms);

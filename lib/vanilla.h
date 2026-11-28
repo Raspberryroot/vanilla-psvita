@@ -219,6 +219,29 @@ size_t vanilla_generate_pps_params(void *data, size_t data_size);
 size_t vanilla_generate_h264_header(void *data, size_t size);
 
 /**
+ * Network statistics for the video stream, for diagnostics. Each call
+ * returns the values accumulated since the previous call.
+ *
+ * `delay_*_us` estimate how long packets spent queued somewhere between the
+ * console and us (relative to the fastest packet seen recently), using the
+ * console's packet timestamps. `clock_permille` is how fast the console's
+ * timestamp clock ran relative to ours (1000 = timestamps are microseconds,
+ * which the delay estimate assumes).
+ */
+typedef struct {
+    uint32_t packets;
+    uint32_t bytes;
+    uint32_t lost;
+    uint32_t late;
+    uint32_t delay_avg_us;
+    uint32_t delay_max_us;
+    uint32_t clock_permille;
+    uint32_t elapsed_ms;
+} vanilla_video_stats_t;
+
+void vanilla_get_video_stats(vanilla_video_stats_t *stats);
+
+/**
  * Send microphone audio
  */
 void vanilla_send_audio(const void *data, size_t size);
