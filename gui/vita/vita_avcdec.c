@@ -94,6 +94,13 @@ static int create_decoder(SceAvcdecCtrl *d, const SceAvcdecQueryDecoderInfo *q)
         : sceAvcdecCreateDecoder(SCE_VIDEODEC_TYPE_HW_AVCDEC, d, q);
 }
 static unsigned int ref_option = 0;
+// Pictures decoded since the current setup was opened. A setup that has
+// worked isn't the cause of later errors (e.g. after the app was in the
+// background), so it's kept instead of escalating to a slower one.
+static unsigned int decoded_since_open = 0;
+// Last attempt to bring a closed decoder back (rate limit)
+static int64_t last_recover_attempt_us = 0;
+static int64_t now_us(void);
 
 // We only ever let the decoder return one picture per call: the Vita's
 // decoder rejects anything else with SCE_AVCDEC_ERROR_INVALID_PARAM (seen
@@ -292,6 +299,7 @@ static int open_with_option(const decoder_option_t *opt)
     }
     decoder_created = 1;
     decoder_query = query;
+    decoded_since_open = 0;
     held_pictures = 0;
     held_since_us = 0;
     calls_since_create = 0;
@@ -365,6 +373,12 @@ unsigned int vita_avcdec_errors_before_escalate(void)
 
 int vita_avcdec_escalate(void)
 {
+    if (decoded_since_open > 0) {
+        // This setup has decoded fine before, so the errors are temporary
+        // (e.g. right after the app was in the background): keep it
+        vpilog("Decoder errors with a setup that worked before, restarting it instead of changing it\n");
+        return vita_avcdec_reset();
+    }
     if (ref_option + 1 >= REF_FRAME_OPTION_COUNT) {
         return -1;
     }
@@ -597,7 +611,12 @@ static int collect_with_stop(int slot, uint32_t newest, SceAvcdecPicture *pictur
 int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFrame *frame)
 {
     if (!decoder_created) {
-        return SCE_AVCDEC_ERROR_NOT_INITIALIZE;
+        // A restart failed earlier (e.g. the system was still using the
+        // video hardware). Try again now and then instead of giving up.
+        int r = vita_avcdec_reset();
+        if (r < 0) {
+            return r;
+        }
     }
 
     // Copy into our own padded buffer. The event buffer belongs to libvanilla
@@ -797,6 +816,7 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFram
     frame->best_effort_timestamp = arrival;
 
     atomic_fetch_add(&stat_decoded, 1);
+    decoded_since_open++;
     if (nongame_marker_pending && atomic_load(&stat_decoded) >= 30) {
         clear_nongame_marker();
     }
@@ -833,19 +853,41 @@ void vita_avcdec_get_backlog_stats(unsigned int *baseline, unsigned int *paced_m
 
 int vita_avcdec_reset(void)
 {
-    if (!decoder_created) {
-        return SCE_AVCDEC_ERROR_NOT_INITIALIZE;
-    }
-
     // Throw away all decoder state (reference frames etc.) by recreating it
     // in the same memory
-    sceAvcdecDeleteDecoder(&decoder);
-    decoder_created = 0;
+    if (decoder_created) {
+        sceAvcdecDeleteDecoder(&decoder);
+        decoder_created = 0;
+    }
 
-    int ret = create_decoder(&decoder, &decoder_query);
+    int ret = -1;
+    if (library_initialized && decoder_mem_uid >= 0) {
+        ret = create_decoder(&decoder, &decoder_query);
+        if (ret < 0) {
+            vpilog("Failed to recreate decoder: 0x%08X, reinitializing it\n", ret);
+        }
+    }
     if (ret < 0) {
-        vpilog("Failed to recreate decoder: 0x%08X\n", ret);
-        return ret;
+        // Start the whole library over with the same setup. If that fails
+        // too, vita_avcdec_decode() keeps retrying (at most 4 times a second)
+        int64_t t = now_us();
+        if (last_recover_attempt_us && t - last_recover_attempt_us < 250000) {
+            return SCE_AVCDEC_ERROR_NOT_INITIALIZE;
+        }
+        last_recover_attempt_us = t;
+        unsigned int decoded_before = decoded_since_open;
+        vita_avcdec_close();
+        if (ref_option >= REF_FRAME_OPTION_COUNT) {
+            ref_option = 0;
+        }
+        ret = open_with_option(&DECODER_OPTIONS[ref_option]);
+        if (ret < 0) {
+            vpilog("Failed to reinitialize decoder: 0x%08X, will retry\n", ret);
+            decoded_since_open = decoded_before;
+            return ret;
+        }
+        decoded_since_open = decoded_before;
+        return 0;
     }
     decoder_created = 1;
     held_pictures = 0;

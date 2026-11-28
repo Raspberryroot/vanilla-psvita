@@ -36,6 +36,7 @@
 
 #ifdef __vita__
 #include "vita/vita_avcdec.h"
+#include <psp2/kernel/threadmgr.h>
 #endif
 
 #ifdef VANILLA_V4L2REQUEST_AVAILABLE
@@ -1013,6 +1014,13 @@ static int vpi_is_idr_access_unit(const uint8_t *data, size_t size)
         && (data[4] & 0x1F) == 7;
 }
 
+// If the stream stopped for this long, the app was probably in the background
+// (PS button) or the network dropped out: start the decoder over cleanly
+#define VITA_STREAM_GAP_US        300000
+// Restart the decoder if it accepts input but returns no pictures for this
+// many access units in a row (about a second)
+#define VITA_NO_PICTURE_LIMIT     60
+
 static void vpi_decode_loop_vita(vpi_decode_state_t *s)
 {
     // The Vita's hardware decoder doesn't cope well with being fed frames
@@ -1023,6 +1031,9 @@ static void vpi_decode_loop_vita(vpi_decode_state_t *s)
     unsigned int error_count = 0;
     unsigned int errors_since_success = 0;
     int resync_pending = 0;
+    unsigned int no_picture_calls = 0;
+    // System time keeps running while the app is suspended
+    SceInt64 last_packet_time = 0;
 
     while (s->thread_running) {
         // sceAvcdecDecode is synchronous, so we can always wait for packets
@@ -1034,6 +1045,18 @@ static void vpi_decode_loop_vita(vpi_decode_state_t *s)
         if (atomic_exchange(&s->vita_need_idr, 0)) {
             need_idr = 1;
         }
+
+        SceInt64 packet_time = sceKernelGetSystemTimeWide();
+        if (last_packet_time && packet_time - last_packet_time > VITA_STREAM_GAP_US) {
+            vpilog("Video paused for %lld ms (app in the background?), restarting decoder\n",
+                   (long long) ((packet_time - last_packet_time) / 1000));
+            vita_avcdec_reset();
+            need_idr = 1;
+            resync_pending = 0;
+            no_picture_calls = 0;
+            errors_since_success = 0;
+        }
+        last_packet_time = packet_time;
 
         if (need_idr) {
             if (!vpi_is_idr_access_unit(pkt->data, pkt->size)) {
@@ -1065,8 +1088,18 @@ static void vpi_decode_loop_vita(vpi_decode_state_t *s)
 
         if (ret > 0) {
             errors_since_success = 0;
+            no_picture_calls = 0;
             vpi_publish_decoded_frame(s);
+        } else if (ret == 0) {
+            if (++no_picture_calls >= VITA_NO_PICTURE_LIMIT) {
+                vpilog("Decoder returned no pictures for %u frames, restarting it\n", no_picture_calls);
+                no_picture_calls = 0;
+                vita_avcdec_reset();
+                need_idr = 1;
+                vanilla_request_idr();
+            }
         } else if (ret < 0) {
+            no_picture_calls = 0;
             // The decoder is configured with as few reference frames as
             // possible for low latency. If it never manages a picture,
             // that's probably too few, so try the next larger setting.
