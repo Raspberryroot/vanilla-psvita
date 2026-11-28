@@ -60,7 +60,10 @@ typedef struct {
     TouchPointPacked points[TOUCHSCREEN_POINTS];
 } TouchScreenState;
 
-pthread_mutex_t button_mtx;
+// Statically initialized because the frontend may set buttons at any time,
+// not just while connected. On some pthread implementations (e.g. the PS
+// Vita's) a zeroed mutex is invalid rather than unlocked.
+pthread_mutex_t button_mtx = PTHREAD_MUTEX_INITIALIZER;
 int32_t current_buttons[VANILLA_BTN_COUNT] = {0};
 int current_touch_x = -1;
 int current_touch_y = -1;
@@ -296,7 +299,6 @@ void *listen_input(void *x)
 {
     gamepad_context_t *info = (gamepad_context_t *) x;
 
-    pthread_mutex_init(&button_mtx, NULL);
 
     struct sockaddr_in addr;
     size_t addr_size;
@@ -307,7 +309,6 @@ void *listen_input(void *x)
         usleep(5555); // Roughly 180Hz, same as the original gamepad
     } while (!is_interrupted());
 
-    pthread_mutex_destroy(&button_mtx);
 
     pthread_exit(NULL);
 

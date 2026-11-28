@@ -36,7 +36,9 @@ typedef struct
     uint8_t payload[2048];
 } VideoPacket;
 
-static pthread_mutex_t idr_mutex;
+// Statically initialized because vanilla_request_idr() can be called by the
+// frontend outside of the video thread's lifetime
+static pthread_mutex_t idr_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int idr_is_queued = 0;
 
 #define VIDEO_PACKET_QUEUE_MAX 1024
@@ -393,7 +395,6 @@ void *listen_video(void *x)
     gamepad_context_t *info = (gamepad_context_t *) x;
     ssize_t size;
 
-    pthread_mutex_init(&idr_mutex, NULL);
     pthread_mutex_init(&video_packet_mutex, NULL);
     pthread_cond_init(&video_packet_cond, NULL);
 
@@ -423,7 +424,6 @@ void *listen_video(void *x)
 
     pthread_cond_destroy(&video_packet_cond);
     pthread_mutex_destroy(&video_packet_mutex);
-    pthread_mutex_destroy(&idr_mutex);
 
     pthread_exit(NULL);
 
