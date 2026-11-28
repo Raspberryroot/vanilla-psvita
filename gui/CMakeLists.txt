@@ -456,6 +456,22 @@ if (VITA)
     add_executable(vanilla main.c)
     target_link_libraries(vanilla PRIVATE vanillagui)
 
+    # Import stub for the decoder's low-delay mode, which VitaSDK's headers
+    # place in the wrong library. Weak, so firmwares without it still run.
+    set(_vita_lowdelay_yml "${CMAKE_CURRENT_SOURCE_DIR}/../vita/SceVideodecLowDelay.yml")
+    set(_vita_lowdelay_dir "${CMAKE_CURRENT_BINARY_DIR}/vita-lowdelay-stub")
+    set(_vita_lowdelay_lib "${_vita_lowdelay_dir}/libSceAvcodecUser_stub_weak.a")
+    add_custom_command(
+        OUTPUT "${_vita_lowdelay_lib}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${_vita_lowdelay_dir}"
+        COMMAND "${VITA_LIBS_GEN}" "${_vita_lowdelay_yml}" "${_vita_lowdelay_dir}"
+        COMMAND ${CMAKE_COMMAND} -E env "VITASDK=${VITASDK}" make -C "${_vita_lowdelay_dir}"
+        DEPENDS "${_vita_lowdelay_yml}"
+        VERBATIM
+    )
+    add_custom_target(vita-lowdelay-stub DEPENDS "${_vita_lowdelay_lib}")
+    add_dependencies(vanillagui vita-lowdelay-stub)
+
     set(_vita_sysroot "${VITASDK}/arm-vita-eabi")
     foreach(_target vanillagui vanilla)
         target_include_directories(${_target} PRIVATE
@@ -483,7 +499,9 @@ if (VITA)
         pthread
         m
         stdc++
-        # Vita system libraries (SDL2 + Vanilla)
+        # Vita system libraries (SDL2 + Vanilla). The low-delay stub must come
+        # before SceVideodec_stub, which has a same-named (wrong) import.
+        "${_vita_lowdelay_lib}"
         SceVideodec_stub
         SceAppMgr_stub
         SceAppUtil_stub

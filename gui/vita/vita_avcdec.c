@@ -30,6 +30,15 @@
 #define OUTPUT_SLOTS     4
 
 #define ALIGN(x, a)      (((x) + ((a) - 1)) & ~((a) - 1))
+
+// Not in VitaSDK's headers under the right library, see
+// vita/SceVideodecLowDelay.yml. Imported weakly.
+int sceAvcdecSetLowDelayModeNongameapp(SceVideodecType codec, int mode);
+#define SCE_AVCDEC_DELAY_MODE_LOW 0
+
+// Arrival times of recently fed access units, indexed by their sequence
+// number (which we pass to the decoder as the PTS)
+#define ARRIVAL_HISTORY 64
 #define SLOT_STRIDE      ALIGN(PICTURE_SIZE, 256 * 1024)
 
 static SceAvcdecCtrl decoder;
@@ -53,6 +62,13 @@ static _Atomic unsigned int stat_decoded = 0;
 static _Atomic unsigned int stat_dropped = 0;
 static _Atomic unsigned int stat_errors = 0;
 static _Atomic unsigned long long stat_decode_us = 0;
+static _Atomic unsigned int stat_depth_sum = 0;
+static _Atomic unsigned int stat_depth_count = 0;
+static _Atomic unsigned int stat_depth_max = 0;
+static _Atomic unsigned int stat_no_output = 0;
+
+static uint32_t au_sequence = 0;
+static int64_t au_arrival[ARRIVAL_HISTORY];
 
 static SceUID alloc_phycont(const char *name, size_t size, void **base)
 {
@@ -83,6 +99,11 @@ int vita_avcdec_open(void)
     init.vertical = CODED_HEIGHT;
     init.numOfRefFrames = REF_FRAMES;
     init.numOfStreams = 1;
+
+    // Ask the decoder to hand pictures back as soon as possible instead of
+    // buffering a few (Vita Moonlight does the same)
+    int low_delay = sceAvcdecSetLowDelayModeNongameapp(SCE_VIDEODEC_TYPE_HW_AVCDEC, SCE_AVCDEC_DELAY_MODE_LOW);
+    vpilog("Decoder low-delay mode: %s (0x%08X)\n", low_delay >= 0 ? "enabled" : "unavailable", low_delay);
 
     ret = sceVideodecInitLibrary(SCE_VIDEODEC_TYPE_HW_AVCDEC, &init);
     if (ret < 0) {
@@ -160,7 +181,7 @@ static int find_free_slot(void)
     return -1;
 }
 
-int vita_avcdec_decode(const uint8_t *data, size_t size, AVFrame *frame)
+int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFrame *frame)
 {
     if (!decoder_created) {
         return SCE_AVCDEC_ERROR_NOT_INITIALIZE;
@@ -194,10 +215,14 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, AVFrame *frame)
     memset(&au, 0, sizeof(au));
     au.es.pBuf = es_buffer;
     au.es.size = size;
-    au.dts.lower = 0xFFFFFFFF;
-    au.dts.upper = 0xFFFFFFFF;
-    au.pts.lower = 0xFFFFFFFF;
-    au.pts.upper = 0xFFFFFFFF;
+    // Tag the access unit with a sequence number so we can tell which input
+    // each output picture belongs to (i.e. how many frames the decoder holds)
+    uint32_t seq = au_sequence++;
+    au_arrival[seq % ARRIVAL_HISTORY] = arrival;
+    au.dts.lower = seq;
+    au.dts.upper = 0;
+    au.pts.lower = seq;
+    au.pts.upper = 0;
 
     SceAvcdecPicture picture;
     memset(&picture, 0, sizeof(picture));
@@ -227,7 +252,21 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, AVFrame *frame)
     }
 
     if (array_picture.numOfOutput != 1) {
+        atomic_fetch_add(&stat_no_output, 1);
         return 0;
+    }
+
+    // Which input this picture came from
+    int64_t picture_arrival = arrival;
+    uint32_t out_seq = picture.info.pts.lower;
+    if (picture.info.pts.upper == 0 && out_seq <= seq && seq - out_seq < ARRIVAL_HISTORY) {
+        unsigned int depth = seq - out_seq;
+        picture_arrival = au_arrival[out_seq % ARRIVAL_HISTORY];
+        atomic_fetch_add(&stat_depth_sum, depth);
+        atomic_fetch_add(&stat_depth_count, 1);
+        unsigned int cur = atomic_load(&stat_depth_max);
+        while (depth > cur && !atomic_compare_exchange_weak(&stat_depth_max, &cur, depth)) {
+        }
     }
 
     if (drop) {
@@ -252,6 +291,7 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, AVFrame *frame)
     frame->data[1] = out + CODED_WIDTH * CODED_HEIGHT;
     frame->linesize[0] = CODED_WIDTH;
     frame->linesize[1] = CODED_WIDTH;
+    frame->pts = picture_arrival;
 
     atomic_fetch_add(&stat_decoded, 1);
 
@@ -317,6 +357,15 @@ void vita_avcdec_close(void)
     free(es_buffer);
     es_buffer = NULL;
     es_buffer_size = 0;
+}
+
+void vita_avcdec_get_depth_stats(unsigned int *avg_x10, unsigned int *max, unsigned int *no_output)
+{
+    unsigned int count = atomic_exchange(&stat_depth_count, 0);
+    unsigned int sum = atomic_exchange(&stat_depth_sum, 0);
+    *avg_x10 = count ? sum * 10 / count : 0;
+    *max = atomic_exchange(&stat_depth_max, 0);
+    *no_output = atomic_exchange(&stat_no_output, 0);
 }
 
 void vita_avcdec_get_stats(unsigned int *decoded, unsigned int *dropped, unsigned int *errors, unsigned long long *decode_us)

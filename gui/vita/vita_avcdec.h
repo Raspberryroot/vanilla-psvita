@@ -21,7 +21,13 @@ int vita_avcdec_open(void);
 // Decodes one access unit (Annex B, as produced by libvanilla).
 // Returns 1 if a picture was written to `frame`, 0 if the decoder produced no
 // picture yet, or a negative SCE error code (caller should request an IDR).
-int vita_avcdec_decode(const uint8_t *data, size_t size, AVFrame *frame);
+// `arrival` is when the access unit reached the frontend; the output frame's
+// pts is set to the arrival time of the input it was decoded from.
+int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFrame *frame);
+
+// How many frames the decoder holds back before returning a picture (since
+// the last call), and how many decode calls returned no picture at all
+void vita_avcdec_get_depth_stats(unsigned int *avg_x10, unsigned int *max, unsigned int *no_output);
 
 // Releases all decoder resources. Safe to call if open failed or was never
 // called.

@@ -180,6 +180,14 @@ static void *watchdog_main(void *arg)
             log_line("", buf);
         }
 
+        unsigned int depth_avg_x10, depth_max, no_output;
+        vita_avcdec_get_depth_stats(&depth_avg_x10, &depth_max, &no_output);
+        if (new_decoded) {
+            snprintf(buf, sizeof(buf), "decoder holds back avg %u.%u frames (max %u), %u decode calls returned no picture",
+                     depth_avg_x10 / 10, depth_avg_x10 % 10, depth_max, no_output);
+            log_line("", buf);
+        }
+
         unsigned int busy_ms = vita_avcdec_busy_ms();
         if (busy_ms > 500) {
             snprintf(buf, sizeof(buf), "WARNING: hardware decoder call has not returned for %u ms", busy_ms);

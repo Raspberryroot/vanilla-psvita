@@ -1042,13 +1042,10 @@ static void vpi_decode_loop_vita(vpi_decode_state_t *s)
             need_idr = 0;
         }
 
-        int64_t arrival = pkt->pts;
-        int ret = vita_avcdec_decode(pkt->data, pkt->size, s->frame);
+        int ret = vita_avcdec_decode(pkt->data, pkt->size, pkt->pts, s->frame);
         av_packet_free(&pkt);
 
         if (ret > 0) {
-            // Remember when the frame arrived, for latency statistics
-            s->frame->pts = arrival;
             vpi_publish_decoded_frame(s);
         } else if (ret < 0) {
             // Rate-limited: writing the log to the memory card is slow
