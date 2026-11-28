@@ -40,6 +40,9 @@ typedef struct {
     int rear_touch_percent;
     // PS Vita: shoulder buttons act as ZL/ZR and the rear touchpad as L/R
     int swap_shoulders;
+    // PS Vita: block the PS button (and quick/power menus) while streaming,
+    // like the Vita's PS4 Remote Play does
+    int lock_ps_button;
 } vpi_config_t;
 
 extern vpi_config_t vpi_config;

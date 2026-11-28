@@ -61,6 +61,8 @@ The Vita is missing some GamePad buttons, so they're mapped like this:
 
 In Settings, **Swap L/R and ZL/ZR** turns the shoulder buttons into ZL/ZR and the rear touchpad into L/R (handy for games that use ZL/ZR a lot).
 
+While a stream is running, the PS button, its quick menu and the power-off menu are blocked, as in the Vita's own PS4 Remote Play (leaving the app mid-stream can freeze the stream). Disconnect through the Vanilla menu (SELECT + START) to use them again, or allow them in Settings (**PS Button in Game**).
+
 On a PS TV with a DualShock, L2/R2/L3/R3 work directly.
 
 ## Tips

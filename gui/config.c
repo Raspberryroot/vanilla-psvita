@@ -174,6 +174,9 @@ void vpi_config_save()
     sprintf(buf, "%i", vpi_config.swap_shoulders);
     xmlTextWriterWriteElement(writer, BAD_CAST "swapshoulders", BAD_CAST buf);
 
+    sprintf(buf, "%i", vpi_config.lock_ps_button);
+    xmlTextWriterWriteElement(writer, BAD_CAST "lockpsbutton", BAD_CAST buf);
+
     xmlTextWriterWriteElement(writer, BAD_CAST "recordingdir", BAD_CAST vpi_config.recording_dir);
 
     xmlTextWriterEndElement(writer); // vanilla
@@ -199,6 +202,7 @@ void vpi_config_init()
     vpi_config.screen_brightness = 0.5f;
     vpi_config.rear_touch_percent = 10;
     vpi_config.swap_shoulders = 0;
+    vpi_config.lock_ps_button = 1;
 
     // Load from file
     char config_fn[1024];
@@ -350,6 +354,8 @@ void vpi_config_init()
                         vpi_config.rear_touch_percent = v < 0 ? 0 : v > 100 ? 100 : v;
                     } else if (!strcmp((const char *) child->name, "swapshoulders") && child->children) {
                         vpi_config.swap_shoulders = atoi((const char *) child->children->content) != 0;
+                    } else if (!strcmp((const char *) child->name, "lockpsbutton") && child->children) {
+                        vpi_config.lock_ps_button = atoi((const char *) child->children->content) != 0;
                     }
                 }
                 child = child->next;

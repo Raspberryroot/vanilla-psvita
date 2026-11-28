@@ -8,6 +8,7 @@
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/motion.h>
 #include <psp2/power.h>
+#include <psp2/shellutil.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -476,6 +477,30 @@ void vpi_vita_record_frame_latency(int64_t us)
     }
 }
 
+// While streaming, the PS button, quick menu (long press) and power-off menu
+// are blocked, exactly as the Vita's PS4 Remote Play does (it calls
+// sceShellUtilLock(0xF) when its stream starts). Leaving the app mid-stream
+// suspends it, and the stream doesn't survive that reliably.
+#define PS_BUTTON_LOCKS (SCE_SHELL_UTIL_LOCK_TYPE_PS_BTN | SCE_SHELL_UTIL_LOCK_TYPE_QUICK_MENU \
+                         | SCE_SHELL_UTIL_LOCK_TYPE_POWEROFF_MENU | SCE_SHELL_UTIL_LOCK_TYPE_UNK8)
+static int shell_events_ready = 0;
+static int ps_button_locked = 0;
+
+static void set_ps_button_locked(int lock)
+{
+    if (lock == ps_button_locked || !shell_events_ready) {
+        return;
+    }
+    if (lock) {
+        if (sceShellUtilLock(PS_BUTTON_LOCKS) >= 0) {
+            ps_button_locked = 1;
+        }
+    } else {
+        sceShellUtilUnlock(PS_BUTTON_LOCKS);
+        ps_button_locked = 0;
+    }
+}
+
 void vpi_vita_init(void)
 {
     // Run at the Vita's highest standard clock speeds. Decoding is done in
@@ -487,6 +512,9 @@ void vpi_vita_init(void)
 
     // Let the power manager know Wi-Fi is in active use
     scePowerSetUsingWireless(SCE_TRUE);
+
+    // Needed before sceShellUtilLock (PS button lock while streaming)
+    shell_events_ready = sceShellUtilInitEvents(0) >= 0;
 
     sceIoMkdir(VITA_DATA_DIR, 0777);
 
@@ -536,6 +564,7 @@ void vpi_vita_init(void)
 void vpi_vita_quit(void)
 {
     log_line("", "Vanilla exiting");
+    set_ps_button_locked(0);
     if (watchdog_running) {
         watchdog_running = 0;
         pthread_join(watchdog_thread, NULL);
@@ -832,6 +861,8 @@ void vpi_vita_update(vui_context_t *vui)
         sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_OLED_DIMMING);
         last_power_tick = now;
     }
+
+    set_ps_button_locked(vui->game_mode && vpi_config.lock_ps_button);
 
     update_motion(vui);
 }

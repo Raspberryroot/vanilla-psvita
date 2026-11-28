@@ -525,6 +525,7 @@ if (VITA)
         SceNet_stub
         SceNetCtl_stub
         ScePower_stub
+        SceShellSvc_stub
         SceSysmodule_stub
         SceTouch_stub
     )

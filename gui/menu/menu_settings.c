@@ -159,6 +159,21 @@ static void swap_shoulders_label(char *buf, size_t size)
     snprintf(buf, size, vpi_config.swap_shoulders ? "Swap L/R and ZL/ZR: On" : "Swap L/R and ZL/ZR: Off");
 }
 
+static void lock_ps_button_label(char *buf, size_t size)
+{
+    snprintf(buf, size, vpi_config.lock_ps_button ? "PS Button in Game: Blocked" : "PS Button in Game: Allowed");
+}
+
+static void toggle_lock_ps_button(vui_context_t *vui, int button, void *v)
+{
+    vpi_config.lock_ps_button = !vpi_config.lock_ps_button;
+    vpi_config_save();
+
+    char label[64];
+    lock_ps_button_label(label, sizeof(label));
+    vui_button_update_text(vui, button, label);
+}
+
 static void toggle_swap_shoulders(vui_context_t *vui, int button, void *v)
 {
     vpi_config.swap_shoulders = !vpi_config.swap_shoulders;
@@ -266,6 +281,13 @@ void vpi_menu_settings(vui_context_t *vui, void *v)
     SETTINGS_NAMES[sc] = VPI_LANG_CONTROLS;
     SETTINGS_TEXT[sc] = swap_shoulders_text;
     SETTINGS_ACTION[sc] = toggle_swap_shoulders;
+    sc++;
+
+    char lock_ps_button_text[64];
+    lock_ps_button_label(lock_ps_button_text, sizeof(lock_ps_button_text));
+    SETTINGS_NAMES[sc] = VPI_LANG_CONTROLS;
+    SETTINGS_TEXT[sc] = lock_ps_button_text;
+    SETTINGS_ACTION[sc] = toggle_lock_ps_button;
     sc++;
 #endif
 
