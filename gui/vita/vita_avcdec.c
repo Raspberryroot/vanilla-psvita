@@ -33,14 +33,11 @@ typedef struct {
     unsigned int refs;
 } decoder_option_t;
 //
-// Tested on hardware: the non-game app setup works but makes no difference
-// (still 3 frames held), so it's not used. The decoder seems to hold
-// numOfRefFrames + 2 pictures (4 -> 5 held, 1 -> 3 held), so as a last
-// experiment try 0 reference frames first: the stream only ever references
-// the immediately preceding frame, which the decoder may keep anyway. If it
-// fails, we move on to 1 after just a couple of errors.
+// Tested on hardware: neither the non-game app setup nor 0 reference frames
+// changes anything (the decoder still holds 3 pictures), so we use the
+// regular setup with 1 reference frame, which is what the stream needs.
 static const decoder_option_t DECODER_OPTIONS[] = {
-    {0, 0}, {0, 1}, {0, 2}, {0, 4}
+    {0, 1}, {0, 2}, {0, 4}
 };
 #define REF_FRAME_OPTION_COUNT (sizeof(DECODER_OPTIONS) / sizeof(DECODER_OPTIONS[0]))
 static int using_nongame = 0;
