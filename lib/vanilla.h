@@ -239,6 +239,14 @@ typedef struct {
     uint32_t elapsed_ms;
     uint32_t reorder_wait_avg_us; // time packets spent in the reorder buffer
     uint32_t reorder_wait_max_us;
+    uint32_t assembly_avg_us;     // last packet of a frame received -> frame queued as an event
+    uint32_t assembly_max_us;
+    uint32_t event_wait_avg_us;   // video event queued -> picked up by the frontend
+    uint32_t event_wait_max_us;
+    uint32_t packet_backlog_max;  // most received packets waiting to be processed
+    uint32_t event_backlog_max;   // most events waiting for the frontend
+    uint32_t input_interval_avg_us; // time between input packets sent to the console
+    uint32_t input_interval_max_us;
 } vanilla_video_stats_t;
 
 void vanilla_get_video_stats(vanilla_video_stats_t *stats);

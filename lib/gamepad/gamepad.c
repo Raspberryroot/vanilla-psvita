@@ -506,8 +506,12 @@ int acquire_event(event_loop_t *loop, vanilla_event_t **event)
 	return ret;
 }
 
+// When each event slot was queued, for latency statistics
+static int64_t event_queued_us[VANILLA_MAX_EVENT_COUNT];
+
 int release_event(event_loop_t *loop)
 {
+	event_queued_us[loop->new_index % VANILLA_MAX_EVENT_COUNT] = stats_now_us();
 	loop->new_index++;
 
     pthread_cond_broadcast(&loop->waitcond);
@@ -561,6 +565,11 @@ int get_event(event_loop_t *loop, vanilla_event_t *event, int wait)
             event->type = pull_event->type;
             event->data = pull_event->data;
             event->size = pull_event->size;
+
+            if (event->type == VANILLA_EVENT_VIDEO) {
+                stats_record_event_wait(stats_now_us() - event_queued_us[loop->used_index % VANILLA_MAX_EVENT_COUNT],
+                                        loop->new_index - loop->used_index);
+            }
 
             pull_event->data = NULL;
 

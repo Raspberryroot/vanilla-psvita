@@ -158,6 +158,16 @@ static void *watchdog_main(void *arg)
                      net.reorder_wait_avg_us / 1000, (net.reorder_wait_avg_us % 1000) / 100,
                      net.reorder_wait_max_us / 1000);
             log_line("", buf);
+
+            snprintf(buf, sizeof(buf),
+                     "latency chain: frame assembly avg %u.%u ms max %u ms, event queue avg %u.%u ms max %u ms, "
+                     "backlog max %u packets %u events, input sent every %u.%u ms (max %u ms)",
+                     net.assembly_avg_us / 1000, (net.assembly_avg_us % 1000) / 100, net.assembly_max_us / 1000,
+                     net.event_wait_avg_us / 1000, (net.event_wait_avg_us % 1000) / 100, net.event_wait_max_us / 1000,
+                     net.packet_backlog_max, net.event_backlog_max,
+                     net.input_interval_avg_us / 1000, (net.input_interval_avg_us % 1000) / 100,
+                     net.input_interval_max_us / 1000);
+            log_line("", buf);
         }
 
         unsigned int lat_count = atomic_exchange(&frame_latency_count, 0);

@@ -155,6 +155,241 @@ static uint8_t *write_slice_nal(int is_idr, int frame_decode_num, uint8_t *out)
     return out;
 }
 
+// --- Network statistics (see vanilla_get_video_stats) ---
+
+static pthread_mutex_t stats_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    int have_seq;
+    int last_seq;
+    int have_ts;
+    uint32_t last_ts;
+    int64_t ts64;
+    int64_t window_start_us;
+    int64_t window_min_offset;
+    int64_t prev_window_min_offset;
+    int64_t interval_start_us;
+    int64_t interval_first_ts;
+    int64_t interval_first_local;
+    int64_t interval_last_ts;
+    int64_t interval_last_local;
+    uint64_t delay_sum;
+    uint32_t delay_count;
+    uint32_t delay_max;
+    uint32_t packets;
+    uint32_t bytes;
+    uint32_t lost;
+    uint32_t late;
+    uint64_t reorder_wait_sum_ms;
+    uint32_t reorder_wait_count;
+    uint32_t reorder_wait_max_ms;
+    uint64_t assembly_sum;
+    uint32_t assembly_count;
+    uint32_t assembly_max;
+    uint64_t event_wait_sum;
+    uint32_t event_wait_count;
+    uint32_t event_wait_max;
+    uint32_t packet_backlog_max;
+    uint32_t event_backlog_max;
+    uint64_t input_interval_sum;
+    uint32_t input_interval_count;
+    uint32_t input_interval_max;
+} vstats;
+
+// When each packet in the receive ring was received
+static int64_t packet_recv_us[1024];
+
+static void stats_add(uint64_t *sum, uint32_t *count, uint32_t *max, int64_t us)
+{
+    if (us < 0) us = 0;
+    pthread_mutex_lock(&stats_mutex);
+    *sum += (uint64_t) us;
+    (*count)++;
+    if ((uint32_t) us > *max) *max = (uint32_t) us;
+    pthread_mutex_unlock(&stats_mutex);
+}
+
+void stats_record_event_wait(int64_t us, size_t backlog)
+{
+    stats_add(&vstats.event_wait_sum, &vstats.event_wait_count, &vstats.event_wait_max, us);
+    pthread_mutex_lock(&stats_mutex);
+    if (backlog > vstats.event_backlog_max) vstats.event_backlog_max = (uint32_t) backlog;
+    pthread_mutex_unlock(&stats_mutex);
+}
+
+void stats_record_input_interval(int64_t us)
+{
+    stats_add(&vstats.input_interval_sum, &vstats.input_interval_count, &vstats.input_interval_max, us);
+}
+
+static void stats_record_packet_backlog(size_t backlog)
+{
+    pthread_mutex_lock(&stats_mutex);
+    if (backlog > vstats.packet_backlog_max) vstats.packet_backlog_max = (uint32_t) backlog;
+    pthread_mutex_unlock(&stats_mutex);
+}
+
+int64_t stats_now_us()
+{
+    struct timespec spec;
+    clock_gettime(CLOCK_REALTIME, &spec);
+    return (int64_t) spec.tv_sec * 1000000 + spec.tv_nsec / 1000;
+}
+
+static void record_video_packet_stats(const VideoPacket *raw, size_t size)
+{
+    // Decode the header from a copy, the consumer thread decodes the original
+    VideoPacket hdr;
+    memcpy(&hdr, raw, 8);
+    uint8_t *b = (uint8_t *) &hdr;
+    for (size_t i = 0; i < 4; i++) {
+        b[i] = reverse_bits(b[i], 8);
+    }
+    int seq = reverse_bits(hdr.seq_id, 10);
+    int64_t local = stats_now_us();
+
+    pthread_mutex_lock(&stats_mutex);
+
+    if (!vstats.interval_start_us) {
+        vstats.interval_start_us = local;
+    }
+
+    vstats.packets++;
+    vstats.bytes += size;
+
+    // Packet loss from gaps in the 10-bit sequence number
+    if (!vstats.have_seq) {
+        vstats.have_seq = 1;
+        vstats.last_seq = seq;
+    } else {
+        int gap = (seq - vstats.last_seq - 1) & (VIDEO_PACKET_QUEUE_MAX - 1);
+        if (gap < VIDEO_PACKET_QUEUE_MAX / 2) {
+            vstats.lost += gap;
+            vstats.last_seq = seq;
+        } else {
+            // Arrived after a later packet: it was late, not lost
+            vstats.late++;
+            if (vstats.lost) vstats.lost--;
+        }
+    }
+
+    // Queueing delay from the console's timestamps. Unlike the bit fields
+    // before it, the timestamp is a plain big-endian 32-bit value.
+    if (hdr.has_timestamp) {
+        const uint8_t *raw_bytes = (const uint8_t *) raw;
+        uint32_t ts = ((uint32_t) raw_bytes[4] << 24) | ((uint32_t) raw_bytes[5] << 16)
+                    | ((uint32_t) raw_bytes[6] << 8) | (uint32_t) raw_bytes[7];
+        if (!vstats.have_ts) {
+            vstats.have_ts = 1;
+            vstats.ts64 = ts;
+            vstats.window_start_us = local;
+            vstats.window_min_offset = INT64_MAX;
+            vstats.prev_window_min_offset = INT64_MAX;
+        } else {
+            vstats.ts64 += (int32_t) (ts - vstats.last_ts);
+        }
+        vstats.last_ts = ts;
+
+        // Offset between our clock and the console's. Its minimum over the
+        // last 10-20 s is the "no queueing" baseline (windowed, so slow
+        // drift between the two clocks doesn't accumulate).
+        int64_t offset = local - vstats.ts64;
+        if (local - vstats.window_start_us > 10000000) {
+            vstats.prev_window_min_offset = vstats.window_min_offset;
+            vstats.window_min_offset = INT64_MAX;
+            vstats.window_start_us = local;
+        }
+        if (offset < vstats.window_min_offset) {
+            vstats.window_min_offset = offset;
+        }
+        int64_t base = vstats.window_min_offset < vstats.prev_window_min_offset
+            ? vstats.window_min_offset : vstats.prev_window_min_offset;
+        uint32_t delay = (uint32_t) (offset - base);
+        vstats.delay_sum += delay;
+        vstats.delay_count++;
+        if (delay > vstats.delay_max) {
+            vstats.delay_max = delay;
+        }
+
+        // Track the span of timestamps and of local time over the interval.
+        // Using min/max instead of first/last keeps reordered packets from
+        // skewing the ratio.
+        if (!vstats.interval_first_local) {
+            vstats.interval_first_ts = vstats.ts64;
+            vstats.interval_last_ts = vstats.ts64;
+            vstats.interval_first_local = local;
+        }
+        if (vstats.ts64 < vstats.interval_first_ts) vstats.interval_first_ts = vstats.ts64;
+        if (vstats.ts64 > vstats.interval_last_ts) vstats.interval_last_ts = vstats.ts64;
+        vstats.interval_last_local = local;
+    }
+
+    pthread_mutex_unlock(&stats_mutex);
+}
+
+static void record_reorder_wait(size_t wait_ms)
+{
+    pthread_mutex_lock(&stats_mutex);
+    vstats.reorder_wait_sum_ms += wait_ms;
+    vstats.reorder_wait_count++;
+    if (wait_ms > vstats.reorder_wait_max_ms) {
+        vstats.reorder_wait_max_ms = (uint32_t) wait_ms;
+    }
+    pthread_mutex_unlock(&stats_mutex);
+}
+
+void vanilla_get_video_stats(vanilla_video_stats_t *stats)
+{
+    int64_t local = stats_now_us();
+
+    pthread_mutex_lock(&stats_mutex);
+
+    memset(stats, 0, sizeof(*stats));
+    stats->packets = vstats.packets;
+    stats->bytes = vstats.bytes;
+    stats->lost = vstats.lost;
+    stats->late = vstats.late;
+    if (vstats.delay_count) {
+        stats->delay_avg_us = (uint32_t) (vstats.delay_sum / vstats.delay_count);
+    }
+    stats->delay_max_us = vstats.delay_max;
+    if (vstats.reorder_wait_count) {
+        stats->reorder_wait_avg_us = (uint32_t) (vstats.reorder_wait_sum_ms * 1000 / vstats.reorder_wait_count);
+    }
+    stats->reorder_wait_max_us = vstats.reorder_wait_max_ms * 1000;
+    if (vstats.assembly_count) stats->assembly_avg_us = (uint32_t) (vstats.assembly_sum / vstats.assembly_count);
+    stats->assembly_max_us = vstats.assembly_max;
+    if (vstats.event_wait_count) stats->event_wait_avg_us = (uint32_t) (vstats.event_wait_sum / vstats.event_wait_count);
+    stats->event_wait_max_us = vstats.event_wait_max;
+    stats->packet_backlog_max = vstats.packet_backlog_max;
+    stats->event_backlog_max = vstats.event_backlog_max;
+    if (vstats.input_interval_count) stats->input_interval_avg_us = (uint32_t) (vstats.input_interval_sum / vstats.input_interval_count);
+    stats->input_interval_max_us = vstats.input_interval_max;
+    int64_t local_span = vstats.interval_last_local - vstats.interval_first_local;
+    if (local_span > 0) {
+        stats->clock_permille = (uint32_t) ((vstats.interval_last_ts - vstats.interval_first_ts) * 1000 / local_span);
+    }
+    if (vstats.interval_start_us) {
+        stats->elapsed_ms = (uint32_t) ((local - vstats.interval_start_us) / 1000);
+    }
+
+    // Start a new interval
+    vstats.packets = vstats.bytes = vstats.lost = vstats.late = 0;
+    vstats.delay_sum = 0;
+    vstats.delay_count = 0;
+    vstats.delay_max = 0;
+    vstats.reorder_wait_sum_ms = 0;
+    vstats.reorder_wait_count = 0;
+    vstats.reorder_wait_max_ms = 0;
+    vstats.assembly_sum = vstats.assembly_count = vstats.assembly_max = 0;
+    vstats.event_wait_sum = vstats.event_wait_count = vstats.event_wait_max = 0;
+    vstats.packet_backlog_max = vstats.event_backlog_max = 0;
+    vstats.input_interval_sum = vstats.input_interval_count = vstats.input_interval_max = 0;
+    vstats.interval_start_us = local;
+    vstats.interval_first_local = 0;
+
+    pthread_mutex_unlock(&stats_mutex);
+}
+
 // Set by the reorder stage when it gave up waiting for missing packets
 static int video_gap_detected = 0;
 
@@ -382,6 +617,11 @@ void handle_video_packet(gamepad_context_t *ctx, VideoPacket *vp)
 
 			release_event(ctx->event_loop);
 
+            if (vp >= video_packet_queue && vp < video_packet_queue + VIDEO_PACKET_QUEUE_MAX) {
+                stats_add(&vstats.assembly_sum, &vstats.assembly_count, &vstats.assembly_max,
+                          stats_now_us() - packet_recv_us[vp - video_packet_queue]);
+            }
+
             // Done with this frame. Don't let later stray packets (e.g.
             // reordered ones) trigger it being emitted a second time.
             video_packet_seq = -1;
@@ -509,6 +749,7 @@ void *consume_video_packets(void *data)
     while (!is_interrupted()) {
         while (video_packet_min < video_packet_max) {
             VideoPacket *vp = &video_packet_queue[video_packet_min % VIDEO_PACKET_QUEUE_MAX];
+            stats_record_packet_backlog(video_packet_max - video_packet_min);
 
             pthread_mutex_unlock(&video_packet_mutex);
             reorder_video_packet(ctx, vp);
@@ -539,185 +780,6 @@ size_t generate_h264_header(void *data, size_t size)
     return (uintptr_t) output - (uintptr_t) data;
 }
 
-// --- Network statistics (see vanilla_get_video_stats) ---
-
-static pthread_mutex_t stats_mutex = PTHREAD_MUTEX_INITIALIZER;
-static struct {
-    int have_seq;
-    int last_seq;
-    int have_ts;
-    uint32_t last_ts;
-    int64_t ts64;
-    int64_t window_start_us;
-    int64_t window_min_offset;
-    int64_t prev_window_min_offset;
-    int64_t interval_start_us;
-    int64_t interval_first_ts;
-    int64_t interval_first_local;
-    int64_t interval_last_ts;
-    int64_t interval_last_local;
-    uint64_t delay_sum;
-    uint32_t delay_count;
-    uint32_t delay_max;
-    uint32_t packets;
-    uint32_t bytes;
-    uint32_t lost;
-    uint32_t late;
-    uint64_t reorder_wait_sum_ms;
-    uint32_t reorder_wait_count;
-    uint32_t reorder_wait_max_ms;
-} vstats;
-
-static int64_t now_us()
-{
-    struct timespec spec;
-    clock_gettime(CLOCK_REALTIME, &spec);
-    return (int64_t) spec.tv_sec * 1000000 + spec.tv_nsec / 1000;
-}
-
-static void record_video_packet_stats(const VideoPacket *raw, size_t size)
-{
-    // Decode the header from a copy, the consumer thread decodes the original
-    VideoPacket hdr;
-    memcpy(&hdr, raw, 8);
-    uint8_t *b = (uint8_t *) &hdr;
-    for (size_t i = 0; i < 4; i++) {
-        b[i] = reverse_bits(b[i], 8);
-    }
-    int seq = reverse_bits(hdr.seq_id, 10);
-    int64_t local = now_us();
-
-    pthread_mutex_lock(&stats_mutex);
-
-    if (!vstats.interval_start_us) {
-        vstats.interval_start_us = local;
-    }
-
-    vstats.packets++;
-    vstats.bytes += size;
-
-    // Packet loss from gaps in the 10-bit sequence number
-    if (!vstats.have_seq) {
-        vstats.have_seq = 1;
-        vstats.last_seq = seq;
-    } else {
-        int gap = (seq - vstats.last_seq - 1) & (VIDEO_PACKET_QUEUE_MAX - 1);
-        if (gap < VIDEO_PACKET_QUEUE_MAX / 2) {
-            vstats.lost += gap;
-            vstats.last_seq = seq;
-        } else {
-            // Arrived after a later packet: it was late, not lost
-            vstats.late++;
-            if (vstats.lost) vstats.lost--;
-        }
-    }
-
-    // Queueing delay from the console's timestamps. Unlike the bit fields
-    // before it, the timestamp is a plain big-endian 32-bit value.
-    if (hdr.has_timestamp) {
-        const uint8_t *raw_bytes = (const uint8_t *) raw;
-        uint32_t ts = ((uint32_t) raw_bytes[4] << 24) | ((uint32_t) raw_bytes[5] << 16)
-                    | ((uint32_t) raw_bytes[6] << 8) | (uint32_t) raw_bytes[7];
-        if (!vstats.have_ts) {
-            vstats.have_ts = 1;
-            vstats.ts64 = ts;
-            vstats.window_start_us = local;
-            vstats.window_min_offset = INT64_MAX;
-            vstats.prev_window_min_offset = INT64_MAX;
-        } else {
-            vstats.ts64 += (int32_t) (ts - vstats.last_ts);
-        }
-        vstats.last_ts = ts;
-
-        // Offset between our clock and the console's. Its minimum over the
-        // last 10-20 s is the "no queueing" baseline (windowed, so slow
-        // drift between the two clocks doesn't accumulate).
-        int64_t offset = local - vstats.ts64;
-        if (local - vstats.window_start_us > 10000000) {
-            vstats.prev_window_min_offset = vstats.window_min_offset;
-            vstats.window_min_offset = INT64_MAX;
-            vstats.window_start_us = local;
-        }
-        if (offset < vstats.window_min_offset) {
-            vstats.window_min_offset = offset;
-        }
-        int64_t base = vstats.window_min_offset < vstats.prev_window_min_offset
-            ? vstats.window_min_offset : vstats.prev_window_min_offset;
-        uint32_t delay = (uint32_t) (offset - base);
-        vstats.delay_sum += delay;
-        vstats.delay_count++;
-        if (delay > vstats.delay_max) {
-            vstats.delay_max = delay;
-        }
-
-        // Track the span of timestamps and of local time over the interval.
-        // Using min/max instead of first/last keeps reordered packets from
-        // skewing the ratio.
-        if (!vstats.interval_first_local) {
-            vstats.interval_first_ts = vstats.ts64;
-            vstats.interval_last_ts = vstats.ts64;
-            vstats.interval_first_local = local;
-        }
-        if (vstats.ts64 < vstats.interval_first_ts) vstats.interval_first_ts = vstats.ts64;
-        if (vstats.ts64 > vstats.interval_last_ts) vstats.interval_last_ts = vstats.ts64;
-        vstats.interval_last_local = local;
-    }
-
-    pthread_mutex_unlock(&stats_mutex);
-}
-
-static void record_reorder_wait(size_t wait_ms)
-{
-    pthread_mutex_lock(&stats_mutex);
-    vstats.reorder_wait_sum_ms += wait_ms;
-    vstats.reorder_wait_count++;
-    if (wait_ms > vstats.reorder_wait_max_ms) {
-        vstats.reorder_wait_max_ms = (uint32_t) wait_ms;
-    }
-    pthread_mutex_unlock(&stats_mutex);
-}
-
-void vanilla_get_video_stats(vanilla_video_stats_t *stats)
-{
-    int64_t local = now_us();
-
-    pthread_mutex_lock(&stats_mutex);
-
-    memset(stats, 0, sizeof(*stats));
-    stats->packets = vstats.packets;
-    stats->bytes = vstats.bytes;
-    stats->lost = vstats.lost;
-    stats->late = vstats.late;
-    if (vstats.delay_count) {
-        stats->delay_avg_us = (uint32_t) (vstats.delay_sum / vstats.delay_count);
-    }
-    stats->delay_max_us = vstats.delay_max;
-    if (vstats.reorder_wait_count) {
-        stats->reorder_wait_avg_us = (uint32_t) (vstats.reorder_wait_sum_ms * 1000 / vstats.reorder_wait_count);
-    }
-    stats->reorder_wait_max_us = vstats.reorder_wait_max_ms * 1000;
-    int64_t local_span = vstats.interval_last_local - vstats.interval_first_local;
-    if (local_span > 0) {
-        stats->clock_permille = (uint32_t) ((vstats.interval_last_ts - vstats.interval_first_ts) * 1000 / local_span);
-    }
-    if (vstats.interval_start_us) {
-        stats->elapsed_ms = (uint32_t) ((local - vstats.interval_start_us) / 1000);
-    }
-
-    // Start a new interval
-    vstats.packets = vstats.bytes = vstats.lost = vstats.late = 0;
-    vstats.delay_sum = 0;
-    vstats.delay_count = 0;
-    vstats.delay_max = 0;
-    vstats.reorder_wait_sum_ms = 0;
-    vstats.reorder_wait_count = 0;
-    vstats.reorder_wait_max_ms = 0;
-    vstats.interval_start_us = local;
-    vstats.interval_first_local = 0;
-
-    pthread_mutex_unlock(&stats_mutex);
-}
-
 void *listen_video(void *x)
 {
     // Receive video
@@ -738,6 +800,7 @@ void *listen_video(void *x)
         VideoPacket *vp = &video_packet_queue[video_packet_max % VIDEO_PACKET_QUEUE_MAX];
         size = recv(info->socket_vid, (void *) vp, sizeof(VideoPacket), 0);
         if (size > 0) {
+            packet_recv_us[video_packet_max % VIDEO_PACKET_QUEUE_MAX] = stats_now_us();
             record_video_packet_stats(vp, size);
 
             pthread_mutex_lock(&video_packet_mutex);

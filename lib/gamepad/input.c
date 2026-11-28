@@ -16,6 +16,7 @@
 #include "gamepad.h"
 #include "vanilla.h"
 #include "util.h"
+#include "video.h"
 
 #define TOUCHSCREEN_POINTS 10
 
@@ -304,7 +305,14 @@ void *listen_input(void *x)
     size_t addr_size;
     create_server_sockaddr(&addr, &addr_size, PORT_HID - 100);
 
+    int64_t last_send = 0;
     do {
+        int64_t now = stats_now_us();
+        if (last_send) {
+            stats_record_input_interval(now - last_send);
+        }
+        last_send = now;
+
         send_input(info->socket_hid, &addr, addr_size);
         usleep(5555); // Roughly 180Hz, same as the original gamepad
     } while (!is_interrupted());
