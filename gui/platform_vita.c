@@ -407,9 +407,9 @@ static void *watchdog_main(void *arg)
         int drain_mode;
         vita_avcdec_get_backlog_stats(&drained, &drain_calls, &resyncs, &drain_mode);
         if (new_decoded) {
-            static const char *const modes[] = { "untested", "work", "don't work" };
+            static const char *const modes[] = { "untested", "works", "doesn't work" };
             snprintf(buf, sizeof(buf), "decoder holds back avg %u.%u frames (max %u), %u decode calls returned no picture; "
-                     "filler pictures %s (%u frames pushed out with %u fillers), %u resyncs so far",
+                     "drain %s (%u recovered in %u tries), %u resyncs so far",
                      depth_avg_x10 / 10, depth_avg_x10 % 10, depth_max, no_output,
                      modes[drain_mode >= 0 && drain_mode <= 2 ? drain_mode : 0], drained, drain_calls, resyncs);
             log_line("", buf);
