@@ -778,7 +778,8 @@ static void update_motion(vui_context_t *vui)
     vanilla_set_button(VANILLA_SENSOR_ACCEL_X, pack_float(state.acceleration.x * GRAVITY));
     vanilla_set_button(VANILLA_SENSOR_ACCEL_Y, pack_float(state.acceleration.z * GRAVITY));
     vanilla_set_button(VANILLA_SENSOR_ACCEL_Z, pack_float(-state.acceleration.y * GRAVITY));
-    vanilla_set_button(VANILLA_SENSOR_GYRO_PITCH, pack_float(state.angularVelocity.x));
+    // Pitch sign checked on hardware too: tilting up/down was inverted with +x
+    vanilla_set_button(VANILLA_SENSOR_GYRO_PITCH, pack_float(-state.angularVelocity.x));
     // Yaw/roll signs checked on hardware: turning the Vita left/right (about
     // its long, upright axis while holding it in front of you) was mirrored
     // with -y.
