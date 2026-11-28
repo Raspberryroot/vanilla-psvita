@@ -1,4 +1,5 @@
-# Import definition for sceAvcdecSetLowDelayModeNongameapp, which lives in
+# Import definitions for the low-delay and asynchronous decoder libraries.
+# sceAvcdecSetLowDelayModeNongameapp lives in
 # its own library (not SceVideodecUser, as VitaSDK's headers have it).
 # Taken from Vita Moonlight (https://github.com/xyzz/vita-moonlight).
 version: 2
@@ -12,3 +13,12 @@ modules:
         nid: 0x6354EEFF
         functions:
           sceAvcdecSetLowDelayModeNongameapp: 0xD57F82C1
+      # Asynchronous decoding (submit an access unit, fetch pictures
+      # separately), as used by the Vita's own PS4 Remote Play client
+      # (gaikai-player.suprx in vs0:app/NPXS10013)
+      SceVideodecAsyncUser:
+        kernel: false
+        nid: 0x7D00D21F
+        functions:
+          sceAvcdecDecodeAuNongameapp: 0x867C75AD
+          sceAvcdecDecodeGetPictureNongameapp: 0xCF3CFC70

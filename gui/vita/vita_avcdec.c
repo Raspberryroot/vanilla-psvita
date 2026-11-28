@@ -31,16 +31,42 @@
 typedef struct {
     int nongame;
     unsigned int refs;
+    int async;
 } decoder_option_t;
 //
-// Tested on hardware: neither the non-game app setup nor 0 reference frames
-// changes anything (the decoder still holds 3 pictures), so we use the
-// regular setup with 1 reference frame, which is what the stream needs.
+// Tested on hardware: the non-game app setup alone, or 0 reference frames,
+// change nothing (the decoder still holds 3 pictures).
+//
+// The Vita's own PS4 Remote Play client (gaikai-player.suprx) does it
+// differently, so that's tried first:
+//  - sceVideodecSetConfig(codec, 2), then low-delay mode 6 (not 0, which
+//    Vita Moonlight uses), then the non-game app init/query/create;
+//  - decoding with the asynchronous API: sceAvcdecDecodeAuNongameapp submits
+//    an access unit, sceAvcdecDecodeGetPictureNongameapp fetches finished
+//    pictures separately (both take a pointer to a timeout in microseconds;
+//    Remote Play uses 2 ms and 500 ms). Fetching doesn't need new input, so
+//    pictures can be collected as soon as they're done.
+// If that fails, fall back to the regular setup that's known to work.
 static const decoder_option_t DECODER_OPTIONS[] = {
-    {0, 1}, {0, 2}, {0, 4}
+    {1, 1, 1}, {0, 1, 0}, {0, 2, 0}, {0, 4, 0}
 };
 #define REF_FRAME_OPTION_COUNT (sizeof(DECODER_OPTIONS) / sizeof(DECODER_OPTIONS[0]))
 static int using_nongame = 0;
+static int using_async = 0;
+
+// Asynchronous decoding API (SceVideodecAsyncUser, see
+// vita/SceVideodecLowDelay.yml). Signatures from how Remote Play calls them.
+int sceAvcdecDecodeAuNongameapp(const SceAvcdecCtrl *decoder, const SceAvcdecAu *au, int *timeout_us);
+int sceAvcdecDecodeGetPictureNongameapp(const SceAvcdecCtrl *decoder, SceAvcdecArrayPicture *array_picture, int *timeout_us);
+int sceVideodecSetConfig(SceVideodecType codec, int config);
+#define REMOTE_PLAY_LOW_DELAY_MODE 6
+#define ASYNC_SUBMIT_TIMEOUT_US    2000
+// How long to wait for this frame's picture after submitting it
+#define ASYNC_PICTURE_WAIT_US      20000
+// How long to wait for further pictures when catching up
+#define ASYNC_DRAIN_WAIT_US        1000
+static unsigned int async_logged = 0;
+static _Atomic unsigned int stat_async_drained = 0;
 
 // Exists while we're trying the non-game app setup for the first time; removed
 // once a picture has been decoded that way (or the setup failed cleanly)
@@ -195,6 +221,8 @@ static int open_with_option(const decoder_option_t *opt)
 {
     unsigned int refs = opt->refs;
     using_nongame = opt->nongame;
+    using_async = opt->async;
+    async_logged = 0;
     int ret;
 
     SceVideodecQueryInitInfoHwAvcdec init;
@@ -206,9 +234,15 @@ static int open_with_option(const decoder_option_t *opt)
     init.numOfStreams = 1;
 
     // Ask the decoder to hand pictures back as soon as possible instead of
-    // buffering a few (Vita Moonlight does the same)
-    int low_delay = sceAvcdecSetLowDelayModeNongameapp(SCE_VIDEODEC_TYPE_HW_AVCDEC, SCE_AVCDEC_DELAY_MODE_LOW);
-    vpilog("Decoder low-delay mode: %s (0x%08X)\n", low_delay >= 0 ? "enabled" : "unavailable", low_delay);
+    // buffering a few. Remote Play also sets config 2 first and uses mode 6;
+    // the regular path keeps what's been tested (mode 0, as Vita Moonlight).
+    if (using_async) {
+        int cfg = sceVideodecSetConfig(SCE_VIDEODEC_TYPE_HW_AVCDEC, 2);
+        vpilog("sceVideodecSetConfig(2): 0x%08X\n", cfg);
+    }
+    int low_delay_mode = using_async ? REMOTE_PLAY_LOW_DELAY_MODE : SCE_AVCDEC_DELAY_MODE_LOW;
+    int low_delay = sceAvcdecSetLowDelayModeNongameapp(SCE_VIDEODEC_TYPE_HW_AVCDEC, low_delay_mode);
+    vpilog("Decoder low-delay mode %d: %s (0x%08X)\n", low_delay_mode, low_delay >= 0 ? "enabled" : "unavailable", low_delay);
 
     ret = using_nongame
         ? sceVideodecInitLibraryNongameapp(SCE_VIDEODEC_TYPE_HW_AVCDEC, &init)
@@ -228,8 +262,11 @@ static int open_with_option(const decoder_option_t *opt)
     SceAvcdecDecoderInfo info;
     memset(&info, 0, sizeof(info));
     // Some firmware may only honour the low-delay mode once the library
-    // is up, so set it again (harmless if it already applied)
-    sceAvcdecSetLowDelayModeNongameapp(SCE_VIDEODEC_TYPE_HW_AVCDEC, SCE_AVCDEC_DELAY_MODE_LOW);
+    // is up, so set it again (harmless if it already applied). Remote Play
+    // sets it once, before everything else, so don't touch it there.
+    if (!using_async) {
+        sceAvcdecSetLowDelayModeNongameapp(SCE_VIDEODEC_TYPE_HW_AVCDEC, SCE_AVCDEC_DELAY_MODE_LOW);
+    }
 
     ret = using_nongame
         ? sceAvcdecQueryDecoderMemSizeNongameapp(SCE_VIDEODEC_TYPE_HW_AVCDEC, &query, &info)
@@ -271,8 +308,8 @@ static int open_with_option(const decoder_option_t *opt)
         }
     }
 
-    vpilog("Vita hardware decoder ready (%s setup, %ux%u, %u reference frames, %u bytes frame memory, %d output slots)\n",
-           using_nongame ? "non-game app" : "regular", CODED_WIDTH, CODED_HEIGHT, refs, info.frameMemSize, OUTPUT_SLOTS);
+    vpilog("Vita hardware decoder ready (%s setup%s, %ux%u, %u reference frames, %u bytes frame memory, %d output slots)\n",
+           using_nongame ? "non-game app" : "regular", using_async ? ", asynchronous decoding like Remote Play" : "", CODED_WIDTH, CODED_HEIGHT, refs, info.frameMemSize, OUTPUT_SLOTS);
 
     return 0;
 
@@ -322,7 +359,8 @@ int vita_avcdec_open(void)
 unsigned int vita_avcdec_errors_before_escalate(void)
 {
     // The 0-reference-frame setting is an experiment: give up on it quickly
-    return ref_option < REF_FRAME_OPTION_COUNT && DECODER_OPTIONS[ref_option].refs == 0 ? 2 : 10;
+    return ref_option < REF_FRAME_OPTION_COUNT
+        && (DECODER_OPTIONS[ref_option].refs == 0 || DECODER_OPTIONS[ref_option].async) ? 2 : 10;
 }
 
 int vita_avcdec_escalate(void)
@@ -430,12 +468,65 @@ static int decode_one(const uint8_t *es, size_t size, uint32_t pts, int slot, Sc
 
     SceUInt64 start = sceKernelGetProcessTimeWide();
     atomic_store(&decode_started_us, start);
-    int ret = sceAvcdecDecode(&decoder, &au, &array_picture);
+    int ret;
+    if (using_async) {
+        // Submit, then wait (briefly) for this frame's picture
+        int timeout = ASYNC_SUBMIT_TIMEOUT_US;
+        ret = sceAvcdecDecodeAuNongameapp(&decoder, &au, &timeout);
+        int pret = 0;
+        if (ret >= 0) {
+            timeout = ASYNC_PICTURE_WAIT_US;
+            pret = sceAvcdecDecodeGetPictureNongameapp(&decoder, &array_picture, &timeout);
+        }
+        if (async_logged < 8) {
+            async_logged++;
+            vpilog("async decode: submit 0x%08X, get picture 0x%08X, %u picture(s), %.1f ms\n",
+                   ret, pret, ret >= 0 ? array_picture.numOfOutput : 0,
+                   (sceKernelGetProcessTimeWide() - start) / 1000.0);
+        }
+    } else {
+        ret = sceAvcdecDecode(&decoder, &au, &array_picture);
+    }
     atomic_store(&decode_started_us, 0);
     atomic_fetch_add(&stat_decode_us, sceKernelGetProcessTimeWide() - start);
 
     *got = ret >= 0 && array_picture.numOfOutput > 0;
     return ret;
+}
+
+static int picture_sequence(const SceAvcdecPicture *picture, uint32_t newest, uint32_t *out_seq);
+
+// Asynchronous mode only: collect pictures that are already finished without
+// submitting anything new (keeps the newest, in the same output slot)
+static void async_collect_more(int slot, uint32_t newest, SceAvcdecPicture *picture, uint32_t *out_seq, int *have_picture, int *got)
+{
+    for (int i = 0; i < 4 && held_pictures > 0; i++) {
+        SceAvcdecPicture p;
+        fill_picture(&p, slot);
+        SceAvcdecPicture *pictures[1] = { &p };
+        SceAvcdecArrayPicture ap;
+        memset(&ap, 0, sizeof(ap));
+        ap.numOfElm = 1;
+        ap.pPicture = pictures;
+
+        int timeout = ASYNC_DRAIN_WAIT_US;
+        SceUInt64 start = sceKernelGetProcessTimeWide();
+        sceAvcdecDecodeGetPictureNongameapp(&decoder, &ap, &timeout);
+        atomic_fetch_add(&stat_decode_us, sceKernelGetProcessTimeWide() - start);
+        if (ap.numOfOutput == 0) {
+            return;
+        }
+
+        uint32_t s;
+        if (picture_sequence(&p, newest, &s) && (!*have_picture || s > *out_seq)) {
+            *picture = p;
+            *out_seq = s;
+            *have_picture = 1;
+            *got = 1;
+            held_pictures = newest - s;
+            atomic_fetch_add(&stat_async_drained, 1);
+        }
+    }
 }
 
 // Which fed access unit a picture belongs to; returns 0 if unknown
@@ -605,6 +696,15 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFram
                held_pictures);
     }
 
+    // Asynchronous mode: pick up any further finished pictures
+    if (using_async && held_pictures > 0) {
+        unsigned int held_now = held_pictures;
+        async_collect_more(slot, seq, &picture, &out_seq, &have_picture, &got);
+        if (trace) {
+            vpilog("decoder trace: collecting finished pictures took it from holding %u to %u\n", held_now, held_pictures);
+        }
+    }
+
     // Collect this frame right away instead of 3 frames later
     if (held_pictures > 0 && stop_state != STOP_BROKEN) {
         unsigned int held_now = held_pictures;
@@ -724,8 +824,8 @@ int vita_avcdec_resync(void)
 
 void vita_avcdec_get_backlog_stats(unsigned int *baseline, unsigned int *paced_ms, unsigned int *resyncs, unsigned int *stop_recovered, int *stop_mode)
 {
-    *stop_recovered = atomic_exchange(&stat_stop_recovered, 0);
-    *stop_mode = stop_state;
+    *stop_recovered = atomic_exchange(&stat_stop_recovered, 0) + atomic_exchange(&stat_async_drained, 0);
+    *stop_mode = using_async ? 1 : stop_state;
     *baseline = baseline_held;
     *paced_ms = (unsigned int) (atomic_exchange(&stat_paced_us, 0) / 1000);
     *resyncs = atomic_load(&stat_resyncs);
