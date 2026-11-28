@@ -168,6 +168,9 @@ void vpi_config_save()
     sprintf(buf, "%i", vpi_config.cursor_in_fullscreen);
     xmlTextWriterWriteElement(writer, BAD_CAST "cursorinfullscreen", BAD_CAST buf);
 
+    sprintf(buf, "%i", vpi_config.rear_touch_percent);
+    xmlTextWriterWriteElement(writer, BAD_CAST "reartouchpercent", BAD_CAST buf);
+
     xmlTextWriterWriteElement(writer, BAD_CAST "recordingdir", BAD_CAST vpi_config.recording_dir);
 
     xmlTextWriterEndElement(writer); // vanilla
@@ -191,6 +194,7 @@ void vpi_config_init()
     vpi_config.cursor_in_fullscreen = 0;
     vpi_config.autoconnect = -1;
     vpi_config.screen_brightness = 0.5f;
+    vpi_config.rear_touch_percent = 10;
 
     // Load from file
     char config_fn[1024];
@@ -337,6 +341,9 @@ void vpi_config_init()
                         }
                     } else if (!strcmp((const char *) child->name, "cursorinfullscreen")) {
                         vpi_config.cursor_in_fullscreen = atoi((const char *) child->children->content);
+                    } else if (!strcmp((const char *) child->name, "reartouchpercent") && child->children) {
+                        int v = atoi((const char *) child->children->content);
+                        vpi_config.rear_touch_percent = v < 0 ? 0 : v > 100 ? 100 : v;
                     }
                 }
                 child = child->next;

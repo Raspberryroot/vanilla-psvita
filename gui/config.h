@@ -35,6 +35,9 @@ typedef struct {
     int autoconnect;
     float screen_brightness;
     int vsync;
+    // PS Vita: how much of the rear touchpad (from the top, in percent) acts
+    // as ZL/ZR; 0 = off
+    int rear_touch_percent;
 } vpi_config_t;
 
 extern vpi_config_t vpi_config;

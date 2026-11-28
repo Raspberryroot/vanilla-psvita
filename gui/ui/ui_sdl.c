@@ -1090,19 +1090,31 @@ int vui_init_sdl(vui_context_t *ctx, int fullscreen)
     // 16kHz in software in mic_callback before forwarding to the Wii U.
     VITA_STAGE("opening microphone");
     SDL_AudioSpec mic_desired = {0};
+#ifdef __vita__
+    // The Vita's microphone only runs at 16 kHz, which is what the Wii U
+    // wants, so take it as-is instead of converting up and back down
+    mic_desired.freq = 16000;
+#else
     mic_desired.freq = 48000;
+#endif
     mic_desired.format = AUDIO_S16LSB;
     mic_desired.callback = mic_callback;
 	mic_desired.userdata = ctx;
     mic_desired.channels = 1;
     sdl_ctx->mic = SDL_OpenAudioDevice(NULL, 1, &mic_desired, NULL, 0);
     if (sdl_ctx->mic) {
+#ifdef __vita__
+		// Already 16 kHz, no resampling needed
+		sdl_ctx->mic_resampler = NULL;
+		vpilog("Microphone opened (16 kHz)\n");
+#else
 		sdl_ctx->mic_resampler = SDL_NewAudioStream(
 			AUDIO_S16LSB, 1, 48000,
 			AUDIO_S16LSB, 1, 16000);
 		if (!sdl_ctx->mic_resampler) {
 			vpilog("Failed to create mic resampler: %s\n", SDL_GetError());
 		}
+#endif
 		ctx->mic_enabled_handler = vui_sdl_mic_set_enabled;
 		ctx->mic_enabled_handler_data = sdl_ctx;
 	} else {

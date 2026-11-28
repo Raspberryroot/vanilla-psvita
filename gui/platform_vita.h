@@ -14,7 +14,7 @@
  * The Vita is missing several of the Wii U GamePad's controls, so they are
  * provided like this:
  *
- *   ZL / ZR        Rear touchpad (top part only), left half / right half
+ *   ZL / ZR        Rear touchpad (top part, size set in Settings), left / right half
  *   HOME           SELECT + START
  *   TV             SELECT + Square
  *   L3 / R3        SELECT + L / SELECT + R

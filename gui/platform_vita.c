@@ -14,6 +14,7 @@
 #include <vanilla.h>
 #include <libavutil/time.h>
 
+#include "config.h"
 #include "menu/menu.h"
 #include "vita/vita_avcdec.h"
 #include "ui/ui_priv.h"
@@ -38,8 +39,7 @@ unsigned int _pthread_stack_default_user = 1 * 1024 * 1024;
 
 // Only the top part of the rear touchpad (where the index fingers rest near
 // the shoulder buttons) acts as ZL/ZR, so holding the Vita doesn't press
-// them by accident. 0 = top edge, 1 = bottom edge.
-#define REAR_ACTIVE_HEIGHT 0.4f
+// them by accident. How much is a setting (vpi_config.rear_touch_percent).
 
 static FILE *log_file = NULL;
 static SDL_mutex *log_mutex = NULL;
@@ -693,7 +693,8 @@ static int handle_rear_touch(vui_context_t *vui, const SDL_TouchFingerEvent *ev)
     // Left half of the rear touchpad's top area is ZL, right half is ZR (as
     // seen from the front, which is how SDL reports it); the rest does
     // nothing (-1)
-    int zone = (ev->y >= REAR_ACTIVE_HEIGHT) ? -1 : (ev->x < 0.5f) ? 0 : 1;
+    float active_height = vpi_config.rear_touch_percent / 100.0f; // 0 = top edge, 1 = bottom edge
+    int zone = (ev->y >= active_height) ? -1 : (ev->x < 0.5f) ? 0 : 1;
 
     if (slot < 0) {
         for (int i = 0; i < MAX_REAR_FINGERS; i++) {

@@ -1,6 +1,7 @@
 #include "menu_settings.h"
 
 #include <vanilla.h>
+#include <stdio.h>
 #include <unistd.h>
 
 #include "config.h"
@@ -118,6 +119,39 @@ static void toggle_hwdec(vui_context_t *vui, int button, void *v)
     vui_button_update_checked(vui, button, !vpi_config.force_software_decode);
 }
 
+#ifdef __vita__
+// Rear touchpad ZL/ZR area: tap to cycle through these (percent of the pad,
+// from the top; 0 = off)
+static const int REAR_TOUCH_STEPS[] = {10, 15, 20, 25, 30, 40, 50, 75, 100, 0};
+#define REAR_TOUCH_STEP_COUNT (sizeof(REAR_TOUCH_STEPS) / sizeof(REAR_TOUCH_STEPS[0]))
+
+static void rear_touch_label(char *buf, size_t size)
+{
+    if (vpi_config.rear_touch_percent <= 0) {
+        snprintf(buf, size, "Rear Touch ZL/ZR: Off");
+    } else {
+        snprintf(buf, size, "Rear Touch ZL/ZR: Top %i%%", vpi_config.rear_touch_percent);
+    }
+}
+
+static void cycle_rear_touch(vui_context_t *vui, int button, void *v)
+{
+    size_t next = 0;
+    for (size_t i = 0; i < REAR_TOUCH_STEP_COUNT; i++) {
+        if (REAR_TOUCH_STEPS[i] == vpi_config.rear_touch_percent) {
+            next = (i + 1) % REAR_TOUCH_STEP_COUNT;
+            break;
+        }
+    }
+    vpi_config.rear_touch_percent = REAR_TOUCH_STEPS[next];
+    vpi_config_save();
+
+    char label[64];
+    rear_touch_label(label, sizeof(label));
+    vui_button_update_text(vui, button, label);
+}
+#endif
+
 void vpi_menu_settings(vui_context_t *vui, void *v)
 {
     vui_reset(vui);
@@ -130,6 +164,7 @@ void vpi_menu_settings(vui_context_t *vui, void *v)
     // Set up settings menu
     #define SETTINGS_COUNT 10
     int SETTINGS_NAMES[SETTINGS_COUNT];
+    const char *SETTINGS_TEXT[SETTINGS_COUNT] = {0}; // overrides the name
     vui_button_callback_t SETTINGS_ACTION[SETTINGS_COUNT];
     int buttons[SETTINGS_COUNT];
 
@@ -193,6 +228,15 @@ void vpi_menu_settings(vui_context_t *vui, void *v)
     sc++;
 #endif
 
+#ifdef __vita__
+    char rear_touch_text[64];
+    rear_touch_label(rear_touch_text, sizeof(rear_touch_text));
+    SETTINGS_NAMES[sc] = VPI_LANG_CONTROLS;
+    SETTINGS_TEXT[sc] = rear_touch_text;
+    SETTINGS_ACTION[sc] = cycle_rear_touch;
+    sc++;
+#endif
+
     // Back button
     vpi_menu_create_back_button(vui, fglayer, return_to_main, (void *) (intptr_t) fglayer);
 
@@ -205,7 +249,7 @@ void vpi_menu_settings(vui_context_t *vui, void *v)
 	for (int index = 0; index < sc; index++) {
         int row = index / COLS;
         int col = index % COLS;
-        buttons[index] = vui_button_create(vui, btnx + btnw * col, btny + BTN_SZ * row, btnw, BTN_SZ, lang(SETTINGS_NAMES[index]), 0, VUI_BUTTON_STYLE_BUTTON, fglayer, SETTINGS_ACTION[index], (void *) (intptr_t) fglayer);
+        buttons[index] = vui_button_create(vui, btnx + btnw * col, btny + BTN_SZ * row, btnw, BTN_SZ, SETTINGS_TEXT[index] ? SETTINGS_TEXT[index] : lang(SETTINGS_NAMES[index]), 0, VUI_BUTTON_STYLE_BUTTON, fglayer, SETTINGS_ACTION[index], (void *) (intptr_t) fglayer);
 	}
 
 #ifdef VANILLA_POLKIT_AVAILABLE

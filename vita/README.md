@@ -39,7 +39,7 @@ The Vita is missing some GamePad buttons, so they're mapped like this:
 | GamePad         | Vita                                   |
 |-----------------|----------------------------------------|
 | Touch screen    | Front touch screen                     |
-| ZL / ZR         | Rear touchpad (top part), left / right |
+| ZL / ZR         | Rear touchpad (top 10 %, adjustable in Settings), left / right |
 | − (minus)       | SELECT (tap)                           |
 | + (plus)        | START                                  |
 | HOME            | SELECT + START                         |
