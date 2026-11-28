@@ -15,10 +15,10 @@
  * provided like this:
  *
  *   ZL / ZR        Rear touchpad (top part, size set in Settings), left / right half
- *   HOME           SELECT + START
+ *   HOME           SELECT + Triangle
  *   TV             SELECT + Square
  *   L3 / R3        SELECT + L / SELECT + R
- *   Vanilla menu   SELECT + Triangle
+ *   Vanilla menu   SELECT + START
  *   -              SELECT (tap)
  *   Gyro/accel     Built-in motion sensors
  *   Touch screen   Front touch screen

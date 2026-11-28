@@ -42,11 +42,11 @@ The Vita is missing some GamePad buttons, so they're mapped like this:
 | ZL / ZR         | Rear touchpad (top 10 %, adjustable in Settings), left / right |
 | − (minus)       | SELECT (tap)                           |
 | + (plus)        | START                                  |
-| HOME            | SELECT + START                         |
+| HOME            | SELECT + Triangle                      |
 | TV              | SELECT + Square                        |
 | L3 / R3         | SELECT + L / SELECT + R                |
 | Gyro / accel    | Vita motion sensors                    |
-| Vanilla menu    | SELECT + Triangle                      |
+| Vanilla menu    | SELECT + START                         |
 
 On a PS TV with a DualShock, L2/R2/L3/R3 work directly.
 

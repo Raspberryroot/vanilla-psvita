@@ -613,7 +613,7 @@ static void tap_button(vui_context_t *vui, int vanilla_btn)
 static int combo_target(int sdl_button)
 {
     switch (sdl_button) {
-    case SDL_CONTROLLER_BUTTON_START:         return VANILLA_BTN_HOME;
+    case SDL_CONTROLLER_BUTTON_Y:             return VANILLA_BTN_HOME; // Triangle
     case SDL_CONTROLLER_BUTTON_X:             return VANILLA_BTN_TV;   // Square
     case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:  return VANILLA_BTN_L3;
     case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return VANILLA_BTN_R3;
@@ -658,7 +658,7 @@ static int handle_controller_button(vui_context_t *vui, const SDL_ControllerButt
     }
 
     if (pressed && combo.select_held) {
-        if (button == SDL_CONTROLLER_BUTTON_Y) { // Triangle
+        if (button == SDL_CONTROLLER_BUTTON_START) {
             combo.combo_used = 1;
             combo.consumed_buttons |= mask;
             combo.consumed_mapping[button] = -1;
