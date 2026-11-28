@@ -32,8 +32,15 @@ typedef struct {
     int nongame;
     unsigned int refs;
 } decoder_option_t;
+//
+// Tested on hardware: the non-game app setup works but makes no difference
+// (still 3 frames held), so it's not used. The decoder seems to hold
+// numOfRefFrames + 2 pictures (4 -> 5 held, 1 -> 3 held), so as a last
+// experiment try 0 reference frames first: the stream only ever references
+// the immediately preceding frame, which the decoder may keep anyway. If it
+// fails, we move on to 1 after just a couple of errors.
 static const decoder_option_t DECODER_OPTIONS[] = {
-    {1, 1}, {0, 1}, {0, 2}, {0, 4}
+    {0, 0}, {0, 1}, {0, 2}, {0, 4}
 };
 #define REF_FRAME_OPTION_COUNT (sizeof(DECODER_OPTIONS) / sizeof(DECODER_OPTIONS[0]))
 static int using_nongame = 0;
@@ -149,7 +156,10 @@ static int have_resynced = 0;
 
 // Collecting held pictures with sceAvcdecDecodeStop (see collect_with_stop)
 enum { STOP_UNTESTED, STOP_WORKS, STOP_BROKEN };
-static int stop_state = STOP_UNTESTED;
+// Disabled: tested on hardware, after sceAvcdecDecodeStop the decoder returns
+// the frame (only if it's an IDR frame), but then silently ignores every
+// non-IDR frame until the next IDR, i.e. Stop really ends the stream.
+static int stop_state = STOP_BROKEN;
 static unsigned int stop_noop_calls = 0;
 static unsigned int calls_since_first_stop = 0;
 static int stop_used = 0;
@@ -310,6 +320,12 @@ int vita_avcdec_open(void)
     // Nothing worked; start from the beginning next time
     ref_option = 0;
     return ret;
+}
+
+unsigned int vita_avcdec_errors_before_escalate(void)
+{
+    // The 0-reference-frame setting is an experiment: give up on it quickly
+    return ref_option < REF_FRAME_OPTION_COUNT && DECODER_OPTIONS[ref_option].refs == 0 ? 2 : 10;
 }
 
 int vita_avcdec_escalate(void)
@@ -614,8 +630,7 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFram
         if (calls_since_create == BASELINE_END_CALL) {
             vpilog("Decoder settled on holding %u pictures back\n", baseline_held);
             if (have_resynced && baseline_held >= held_before_resync) {
-                vpilog("Resync didn't reduce the delay, not resyncing again\n");
-                resync_useless = 1;
+                vpilog("Resync didn't reduce the delay this time\n");
             }
         }
     }

@@ -1070,7 +1070,7 @@ static void vpi_decode_loop_vita(vpi_decode_state_t *s)
             // The decoder is configured with as few reference frames as
             // possible for low latency. If it never manages a picture,
             // that's probably too few, so try the next larger setting.
-            if (++errors_since_success >= 10) {
+            if (++errors_since_success >= vita_avcdec_errors_before_escalate()) {
                 errors_since_success = 0;
                 vita_avcdec_escalate();
             }

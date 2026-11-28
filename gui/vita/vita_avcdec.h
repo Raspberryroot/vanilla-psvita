@@ -34,6 +34,9 @@ void vita_avcdec_get_depth_stats(unsigned int *avg_x10, unsigned int *max, unsig
 // Returns 0 on success, -1 if there's nothing larger to try.
 int vita_avcdec_escalate(void);
 
+// How many decode errors in a row should trigger vita_avcdec_escalate()
+unsigned int vita_avcdec_errors_before_escalate(void);
+
 // Releases all decoder resources. Safe to call if open failed or was never
 // called.
 void vita_avcdec_close(void);
