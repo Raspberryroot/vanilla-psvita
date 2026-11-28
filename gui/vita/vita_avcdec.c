@@ -22,8 +22,47 @@
 // returning them, so ask for as few as the stream needs: libvanilla's SPS
 // declares max_num_ref_frames = 1. If a setting turns out not to work,
 // escalate to the next one.
-static const unsigned int REF_FRAME_OPTIONS[] = {1, 2, 4};
-#define REF_FRAME_OPTION_COUNT (sizeof(REF_FRAME_OPTIONS) / sizeof(REF_FRAME_OPTIONS[0]))
+//
+// First try the "non-game app" variants of the setup functions. The Vita
+// system software uses these for its own apps (e.g. Remote Play), and the
+// low-delay mode setting is named after them, so it may only take effect for
+// decoders created this way. They live in the same system library as the
+// regular functions; if they fail, we use the regular ones.
+typedef struct {
+    int nongame;
+    unsigned int refs;
+} decoder_option_t;
+static const decoder_option_t DECODER_OPTIONS[] = {
+    {1, 1}, {0, 1}, {0, 2}, {0, 4}
+};
+#define REF_FRAME_OPTION_COUNT (sizeof(DECODER_OPTIONS) / sizeof(DECODER_OPTIONS[0]))
+static int using_nongame = 0;
+
+// Exists while we're trying the non-game app setup for the first time; removed
+// once a picture has been decoded that way (or the setup failed cleanly)
+#define NONGAME_MARKER "ux0:data/Vanilla/nongame_decoder_trial"
+static int nongame_marker_pending = 0;
+
+static void clear_nongame_marker(void)
+{
+    if (nongame_marker_pending) {
+        remove(NONGAME_MARKER);
+        nongame_marker_pending = 0;
+    }
+}
+
+// Same signatures as the regular functions (exported by SceVideodecUser,
+// see vita-headers' db)
+int sceVideodecInitLibraryNongameapp(SceVideodecType codec, const SceVideodecQueryInitInfoHwAvcdec *initInfo);
+int sceAvcdecQueryDecoderMemSizeNongameapp(SceVideodecType codec, const SceAvcdecQueryDecoderInfo *query, SceAvcdecDecoderInfo *decoderInfo);
+int sceAvcdecCreateDecoderNongameapp(SceVideodecType codec, SceAvcdecCtrl *decoder, const SceAvcdecQueryDecoderInfo *query);
+
+static int create_decoder(SceAvcdecCtrl *d, const SceAvcdecQueryDecoderInfo *q)
+{
+    return using_nongame
+        ? sceAvcdecCreateDecoderNongameapp(SCE_VIDEODEC_TYPE_HW_AVCDEC, d, q)
+        : sceAvcdecCreateDecoder(SCE_VIDEODEC_TYPE_HW_AVCDEC, d, q);
+}
 static unsigned int ref_option = 0;
 
 // We only ever let the decoder return one picture per call: the Vita's
@@ -135,8 +174,10 @@ static SceUID alloc_phycont(const char *name, size_t size, void **base)
     return uid;
 }
 
-static int open_with_refs(unsigned int refs)
+static int open_with_option(const decoder_option_t *opt)
 {
+    unsigned int refs = opt->refs;
+    using_nongame = opt->nongame;
     int ret;
 
     SceVideodecQueryInitInfoHwAvcdec init;
@@ -152,9 +193,11 @@ static int open_with_refs(unsigned int refs)
     int low_delay = sceAvcdecSetLowDelayModeNongameapp(SCE_VIDEODEC_TYPE_HW_AVCDEC, SCE_AVCDEC_DELAY_MODE_LOW);
     vpilog("Decoder low-delay mode: %s (0x%08X)\n", low_delay >= 0 ? "enabled" : "unavailable", low_delay);
 
-    ret = sceVideodecInitLibrary(SCE_VIDEODEC_TYPE_HW_AVCDEC, &init);
+    ret = using_nongame
+        ? sceVideodecInitLibraryNongameapp(SCE_VIDEODEC_TYPE_HW_AVCDEC, &init)
+        : sceVideodecInitLibrary(SCE_VIDEODEC_TYPE_HW_AVCDEC, &init);
     if (ret < 0) {
-        vpilog("sceVideodecInitLibrary failed: 0x%08X\n", ret);
+        vpilog("sceVideodecInitLibrary%s failed: 0x%08X\n", using_nongame ? "Nongameapp" : "", ret);
         goto fail;
     }
     library_initialized = 1;
@@ -167,9 +210,15 @@ static int open_with_refs(unsigned int refs)
 
     SceAvcdecDecoderInfo info;
     memset(&info, 0, sizeof(info));
-    ret = sceAvcdecQueryDecoderMemSize(SCE_VIDEODEC_TYPE_HW_AVCDEC, &query, &info);
+    // Some firmware may only honour the low-delay mode once the library
+    // is up, so set it again (harmless if it already applied)
+    sceAvcdecSetLowDelayModeNongameapp(SCE_VIDEODEC_TYPE_HW_AVCDEC, SCE_AVCDEC_DELAY_MODE_LOW);
+
+    ret = using_nongame
+        ? sceAvcdecQueryDecoderMemSizeNongameapp(SCE_VIDEODEC_TYPE_HW_AVCDEC, &query, &info)
+        : sceAvcdecQueryDecoderMemSize(SCE_VIDEODEC_TYPE_HW_AVCDEC, &query, &info);
     if (ret < 0) {
-        vpilog("sceAvcdecQueryDecoderMemSize failed: 0x%08X\n", ret);
+        vpilog("sceAvcdecQueryDecoderMemSize%s failed: 0x%08X\n", using_nongame ? "Nongameapp" : "", ret);
         goto fail;
     }
 
@@ -182,9 +231,9 @@ static int open_with_refs(unsigned int refs)
     }
     decoder.frameBuf.size = ALIGN(info.frameMemSize, 1024 * 1024);
 
-    ret = sceAvcdecCreateDecoder(SCE_VIDEODEC_TYPE_HW_AVCDEC, &decoder, &query);
+    ret = create_decoder(&decoder, &query);
     if (ret < 0) {
-        vpilog("sceAvcdecCreateDecoder failed: 0x%08X\n", ret);
+        vpilog("sceAvcdecCreateDecoder%s failed: 0x%08X\n", using_nongame ? "Nongameapp" : "", ret);
         goto fail;
     }
     decoder_created = 1;
@@ -205,8 +254,8 @@ static int open_with_refs(unsigned int refs)
         }
     }
 
-    vpilog("Vita hardware decoder ready (%ux%u, %u reference frames, %u bytes frame memory, %d output slots)\n",
-           CODED_WIDTH, CODED_HEIGHT, refs, info.frameMemSize, OUTPUT_SLOTS);
+    vpilog("Vita hardware decoder ready (%s setup, %ux%u, %u reference frames, %u bytes frame memory, %d output slots)\n",
+           using_nongame ? "non-game app" : "regular", CODED_WIDTH, CODED_HEIGHT, refs, info.frameMemSize, OUTPUT_SLOTS);
 
     return 0;
 
@@ -221,11 +270,31 @@ int vita_avcdec_open(void)
 
     int ret = -1;
     for (; ref_option < REF_FRAME_OPTION_COUNT; ref_option++) {
-        ret = open_with_refs(REF_FRAME_OPTIONS[ref_option]);
+        const decoder_option_t *opt = &DECODER_OPTIONS[ref_option];
+        if (opt->nongame) {
+            // These functions are undocumented. If the app crashed while
+            // trying them last time, the marker file is still there: skip.
+            FILE *marker = fopen(NONGAME_MARKER, "rb");
+            if (marker) {
+                fclose(marker);
+                vpilog("Skipping non-game app decoder setup (it crashed last time; delete %s to retry)\n", NONGAME_MARKER);
+                continue;
+            }
+            marker = fopen(NONGAME_MARKER, "wb");
+            if (marker) {
+                fclose(marker);
+            }
+            nongame_marker_pending = 1;
+        }
+        ret = open_with_option(opt);
         if (ret == 0) {
             return 0;
         }
-        vpilog("Decoder setup with %u reference frames failed (0x%08X)\n", REF_FRAME_OPTIONS[ref_option], ret);
+        if (opt->nongame) {
+            clear_nongame_marker();
+        }
+        vpilog("Decoder setup (%s, %u reference frames) failed (0x%08X)\n",
+               opt->nongame ? "non-game app" : "regular", opt->refs, ret);
     }
 
     // Nothing worked; start from the beginning next time
@@ -239,7 +308,9 @@ int vita_avcdec_escalate(void)
         return -1;
     }
     ref_option++;
-    vpilog("Decoder keeps failing, retrying with %u reference frames\n", REF_FRAME_OPTIONS[ref_option]);
+    clear_nongame_marker();
+    vpilog("Decoder keeps failing, retrying with %s setup and %u reference frames\n",
+           DECODER_OPTIONS[ref_option].nongame ? "non-game app" : "regular", DECODER_OPTIONS[ref_option].refs);
     return vita_avcdec_open();
 }
 
@@ -529,6 +600,9 @@ int vita_avcdec_decode(const uint8_t *data, size_t size, int64_t arrival, AVFram
     frame->best_effort_timestamp = arrival;
 
     atomic_fetch_add(&stat_decoded, 1);
+    if (nongame_marker_pending && atomic_load(&stat_decoded) >= 30) {
+        clear_nongame_marker();
+    }
 
     return 1;
 }
@@ -569,7 +643,7 @@ int vita_avcdec_reset(void)
     sceAvcdecDeleteDecoder(&decoder);
     decoder_created = 0;
 
-    int ret = sceAvcdecCreateDecoder(SCE_VIDEODEC_TYPE_HW_AVCDEC, &decoder, &decoder_query);
+    int ret = create_decoder(&decoder, &decoder_query);
     if (ret < 0) {
         vpilog("Failed to recreate decoder: 0x%08X\n", ret);
         return ret;

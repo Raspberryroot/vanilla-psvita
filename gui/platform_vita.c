@@ -747,8 +747,11 @@ static void update_motion(vui_context_t *vui)
     vanilla_set_button(VANILLA_SENSOR_ACCEL_Y, pack_float(state.acceleration.z * GRAVITY));
     vanilla_set_button(VANILLA_SENSOR_ACCEL_Z, pack_float(-state.acceleration.y * GRAVITY));
     vanilla_set_button(VANILLA_SENSOR_GYRO_PITCH, pack_float(state.angularVelocity.x));
-    vanilla_set_button(VANILLA_SENSOR_GYRO_YAW, pack_float(-state.angularVelocity.z));
-    vanilla_set_button(VANILLA_SENSOR_GYRO_ROLL, pack_float(-state.angularVelocity.y));
+    // Yaw/roll signs checked on hardware: turning the Vita left/right (about
+    // its long, upright axis while holding it in front of you) was mirrored
+    // with -y.
+    vanilla_set_button(VANILLA_SENSOR_GYRO_YAW, pack_float(state.angularVelocity.z));
+    vanilla_set_button(VANILLA_SENSOR_GYRO_ROLL, pack_float(state.angularVelocity.y));
 }
 
 void vpi_vita_update(vui_context_t *vui)
