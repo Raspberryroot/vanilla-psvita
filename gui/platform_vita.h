@@ -44,6 +44,9 @@ void vpi_vita_log_va(const char *fmt, va_list va);
 void vpi_vita_stage(const char *stage, int log);
 void vpi_vita_frame_presented(void);
 
+// Time from a video frame reaching the frontend to it being presented
+void vpi_vita_record_frame_latency(int64_t us);
+
 #define VITA_STAGE(s)       vpi_vita_stage((s), 1)
 #define VITA_LOOP_STAGE(s)  vpi_vita_stage((s), 0)
 

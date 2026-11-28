@@ -412,6 +412,8 @@ static size_t reorder_arrival[VIDEO_PACKET_QUEUE_MAX];
 static int reorder_expected = -1;
 static int reorder_held = 0;
 
+static void record_reorder_wait(size_t wait_ms);
+
 static void reorder_reset()
 {
     memset(reorder_slots, 0, sizeof(reorder_slots));
@@ -462,6 +464,7 @@ static void reorder_video_packet(gamepad_context_t *ctx, VideoPacket *vp)
             // Next packet in sequence is here, pass it on
             reorder_slots[reorder_expected] = NULL;
             reorder_held--;
+            record_reorder_wait(get_millis() - reorder_arrival[reorder_expected]);
             reorder_expected = (reorder_expected + 1) & mask;
             handle_video_packet(ctx, next);
             continue;
@@ -560,6 +563,9 @@ static struct {
     uint32_t bytes;
     uint32_t lost;
     uint32_t late;
+    uint64_t reorder_wait_sum_ms;
+    uint32_t reorder_wait_count;
+    uint32_t reorder_wait_max_ms;
 } vstats;
 
 static int64_t now_us()
@@ -606,9 +612,12 @@ static void record_video_packet_stats(const VideoPacket *raw, size_t size)
         }
     }
 
-    // Queueing delay from the console's timestamps
+    // Queueing delay from the console's timestamps. Unlike the bit fields
+    // before it, the timestamp is a plain big-endian 32-bit value.
     if (hdr.has_timestamp) {
-        uint32_t ts = reverse_bits(hdr.timestamp, 32);
+        const uint8_t *raw_bytes = (const uint8_t *) raw;
+        uint32_t ts = ((uint32_t) raw_bytes[4] << 24) | ((uint32_t) raw_bytes[5] << 16)
+                    | ((uint32_t) raw_bytes[6] << 8) | (uint32_t) raw_bytes[7];
         if (!vstats.have_ts) {
             vstats.have_ts = 1;
             vstats.ts64 = ts;
@@ -641,14 +650,30 @@ static void record_video_packet_stats(const VideoPacket *raw, size_t size)
             vstats.delay_max = delay;
         }
 
+        // Track the span of timestamps and of local time over the interval.
+        // Using min/max instead of first/last keeps reordered packets from
+        // skewing the ratio.
         if (!vstats.interval_first_local) {
             vstats.interval_first_ts = vstats.ts64;
+            vstats.interval_last_ts = vstats.ts64;
             vstats.interval_first_local = local;
         }
-        vstats.interval_last_ts = vstats.ts64;
+        if (vstats.ts64 < vstats.interval_first_ts) vstats.interval_first_ts = vstats.ts64;
+        if (vstats.ts64 > vstats.interval_last_ts) vstats.interval_last_ts = vstats.ts64;
         vstats.interval_last_local = local;
     }
 
+    pthread_mutex_unlock(&stats_mutex);
+}
+
+static void record_reorder_wait(size_t wait_ms)
+{
+    pthread_mutex_lock(&stats_mutex);
+    vstats.reorder_wait_sum_ms += wait_ms;
+    vstats.reorder_wait_count++;
+    if (wait_ms > vstats.reorder_wait_max_ms) {
+        vstats.reorder_wait_max_ms = (uint32_t) wait_ms;
+    }
     pthread_mutex_unlock(&stats_mutex);
 }
 
@@ -667,6 +692,10 @@ void vanilla_get_video_stats(vanilla_video_stats_t *stats)
         stats->delay_avg_us = (uint32_t) (vstats.delay_sum / vstats.delay_count);
     }
     stats->delay_max_us = vstats.delay_max;
+    if (vstats.reorder_wait_count) {
+        stats->reorder_wait_avg_us = (uint32_t) (vstats.reorder_wait_sum_ms * 1000 / vstats.reorder_wait_count);
+    }
+    stats->reorder_wait_max_us = vstats.reorder_wait_max_ms * 1000;
     int64_t local_span = vstats.interval_last_local - vstats.interval_first_local;
     if (local_span > 0) {
         stats->clock_permille = (uint32_t) ((vstats.interval_last_ts - vstats.interval_first_ts) * 1000 / local_span);
@@ -680,6 +709,9 @@ void vanilla_get_video_stats(vanilla_video_stats_t *stats)
     vstats.delay_sum = 0;
     vstats.delay_count = 0;
     vstats.delay_max = 0;
+    vstats.reorder_wait_sum_ms = 0;
+    vstats.reorder_wait_count = 0;
+    vstats.reorder_wait_max_ms = 0;
     vstats.interval_start_us = local;
     vstats.interval_first_local = 0;
 

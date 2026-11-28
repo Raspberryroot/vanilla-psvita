@@ -1,6 +1,7 @@
 #include "platform_vita.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/motion.h>
@@ -37,6 +38,9 @@ static SDL_mutex *log_mutex = NULL;
 
 static const char *volatile current_stage = "startup";
 static volatile Uint32 frames_presented = 0;
+static _Atomic unsigned long long frame_latency_sum_us = 0;
+static _Atomic unsigned int frame_latency_count = 0;
+static _Atomic unsigned int frame_latency_max_us = 0;
 static volatile int watchdog_running = 0;
 static pthread_t watchdog_thread;
 
@@ -144,12 +148,25 @@ static void *watchdog_main(void *arg)
             unsigned int loss_permille = expected ? net.lost * 1000 / expected : 0;
             snprintf(buf, sizeof(buf),
                      "network: %u.%u Mbit/s, %u packets/s, loss %u.%u%% (%u lost, %u late), "
-                     "queue delay avg %u ms max %u ms, console clock %u.%u%%",
+                     "queue delay avg %u ms max %u ms, console clock %u.%u%%, "
+                     "reorder wait avg %u.%u ms max %u ms",
                      kbps / 1000, (kbps % 1000) / 100,
                      net.packets * 1000 / net.elapsed_ms,
                      loss_permille / 10, loss_permille % 10, net.lost, net.late,
                      net.delay_avg_us / 1000, net.delay_max_us / 1000,
-                     net.clock_permille / 10, net.clock_permille % 10);
+                     net.clock_permille / 10, net.clock_permille % 10,
+                     net.reorder_wait_avg_us / 1000, (net.reorder_wait_avg_us % 1000) / 100,
+                     net.reorder_wait_max_us / 1000);
+            log_line("", buf);
+        }
+
+        unsigned int lat_count = atomic_exchange(&frame_latency_count, 0);
+        unsigned long long lat_sum = atomic_exchange(&frame_latency_sum_us, 0);
+        unsigned int lat_max = atomic_exchange(&frame_latency_max_us, 0);
+        if (lat_count) {
+            snprintf(buf, sizeof(buf), "vita pipeline: frame arrival to on screen avg %llu.%llu ms max %u.%u ms",
+                     (lat_sum / lat_count) / 1000, ((lat_sum / lat_count) % 1000) / 100,
+                     lat_max / 1000, (lat_max % 1000) / 100);
             log_line("", buf);
         }
 
@@ -185,6 +202,18 @@ void vpi_vita_stage(const char *stage, int log)
 void vpi_vita_frame_presented(void)
 {
     frames_presented++;
+}
+
+void vpi_vita_record_frame_latency(int64_t us)
+{
+    if (us < 0) {
+        return;
+    }
+    atomic_fetch_add(&frame_latency_sum_us, (unsigned long long) us);
+    atomic_fetch_add(&frame_latency_count, 1);
+    unsigned int cur = atomic_load(&frame_latency_max_us);
+    while ((unsigned int) us > cur && !atomic_compare_exchange_weak(&frame_latency_max_us, &cur, (unsigned int) us)) {
+    }
 }
 
 void vpi_vita_init(void)

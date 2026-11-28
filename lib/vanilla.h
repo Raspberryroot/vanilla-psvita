@@ -237,6 +237,8 @@ typedef struct {
     uint32_t delay_max_us;
     uint32_t clock_permille;
     uint32_t elapsed_ms;
+    uint32_t reorder_wait_avg_us; // time packets spent in the reorder buffer
+    uint32_t reorder_wait_max_us;
 } vanilla_video_stats_t;
 
 void vanilla_get_video_stats(vanilla_video_stats_t *stats);

@@ -68,6 +68,7 @@
 #include "platform_vita.h"
 
 #ifdef __vita__
+#include <libavutil/time.h>
 #include <psp2/kernel/dmac.h>
 #endif
 
@@ -2837,6 +2838,14 @@ int vui_update_sdl(vui_context_t *vui)
         SDL_RenderPresent(renderer);
 #ifdef __vita__
         vpi_vita_frame_presented();
+        if (vui->game_mode && sdl_ctx->held_frame->format != -1) {
+            static int64_t last_presented_pts = AV_NOPTS_VALUE;
+            int64_t pts = sdl_ctx->held_frame->pts;
+            if (pts != AV_NOPTS_VALUE && pts != last_presented_pts) {
+                vpi_vita_record_frame_latency(av_gettime_relative() - pts);
+                last_presented_pts = pts;
+            }
+        }
 #endif
     }
 
